@@ -1,22 +1,5 @@
 import { PSL_RULES } from "./psl-data.js";
 
-interface PSLRule {
-  labels: string[];
-  isException: boolean;
-  isWildcard: boolean;
-}
-
-function parseRule(raw: string): PSLRule {
-  const isException = raw.startsWith("!");
-  const cleaned = isException ? raw.slice(1) : raw;
-  const isWildcard = cleaned.startsWith("*.");
-  const effective = isWildcard ? cleaned.slice(2) : cleaned;
-  const labels = effective.split(".").reverse();
-  return { labels, isException, isWildcard };
-}
-
-const RULES: PSLRule[] = PSL_RULES.map(parseRule);
-
 interface TrieNode {
   children: Map<string, TrieNode>;
   isPublicSuffix: boolean;
@@ -33,39 +16,59 @@ function createNode(): TrieNode {
   };
 }
 
-const ROOT: TrieNode = createNode();
+let root: TrieNode | null = null;
 
-for (const rule of RULES) {
-  if (rule.isException) {
-    let node = ROOT;
-    for (let i = 0; i < rule.labels.length - 1; i++) {
-      const label = rule.labels[i]!;
-      if (!node.children.has(label)) {
-        node.children.set(label, createNode());
+function buildTrie(): TrieNode {
+  const built = createNode();
+
+  for (const raw of PSL_RULES) {
+    const isException = raw.startsWith("!");
+    const cleaned = isException ? raw.slice(1) : raw;
+    const isWildcard = cleaned.startsWith("*.");
+    const effective = isWildcard ? cleaned.slice(2) : cleaned;
+    const labels = effective.split(".");
+
+    if (isException) {
+      let node = built;
+      for (let i = labels.length - 1; i >= 1; i--) {
+        const label = labels[i]!;
+        let child = node.children.get(label);
+        if (!child) {
+          child = createNode();
+          node.children.set(label, child);
+        }
+        node = child;
       }
-      node = node.children.get(label)!;
+      node.exceptions.add(labels[0]!);
+      continue;
     }
-    node.exceptions.add(rule.labels[rule.labels.length - 1]!);
-    continue;
+
+    let node = built;
+    for (let i = labels.length - 1; i >= 0; i--) {
+      const label = labels[i]!;
+      let child = node.children.get(label);
+      if (!child) {
+        child = createNode();
+        node.children.set(label, child);
+      }
+      node = child;
+    }
+    if (isWildcard) {
+      node.hasWildcard = true;
+    } else {
+      node.isPublicSuffix = true;
+    }
   }
 
-  let node = ROOT;
-  for (const label of rule.labels) {
-    if (!node.children.has(label)) {
-      node.children.set(label, createNode());
-    }
-    node = node.children.get(label)!;
-  }
-  if (rule.isWildcard) {
-    node.hasWildcard = true;
-  } else {
-    node.isPublicSuffix = true;
-  }
+  return built;
 }
 
 function findEffectiveTLDLength(domain: string): number {
+  if (root === null) {
+    root = buildTrie();
+  }
   const labels = domain.split(".").reverse();
-  let node = ROOT;
+  let node = root;
   let etldLabels = 1;
 
   for (let i = 0; i < labels.length; i++) {

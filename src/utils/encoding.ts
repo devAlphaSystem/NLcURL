@@ -2,9 +2,9 @@ import * as zlib from "node:zlib";
 import { promisify } from "node:util";
 import { Transform } from "node:stream";
 
-const gunzipAsync = promisify(zlib.gunzip);
-const inflateAsync = promisify(zlib.inflate);
-const brotliDecompressAsync = promisify(zlib.brotliDecompress);
+const gunzipAsync = promisify(zlib.gunzip) as (buf: zlib.InputType, opts?: zlib.ZlibOptions) => Promise<Buffer>;
+const inflateAsync = promisify(zlib.inflate) as (buf: zlib.InputType, opts?: zlib.ZlibOptions) => Promise<Buffer>;
+const brotliDecompressAsync = promisify(zlib.brotliDecompress) as (buf: zlib.InputType, opts?: zlib.BrotliOptions) => Promise<Buffer>;
 
 const _zstdFn = (zlib as Record<string, unknown>)["zstdDecompress"];
 const zstdDecompressAsync: ((buf: Buffer) => Promise<Buffer>) | null = typeof _zstdFn === "function" ? (promisify(_zstdFn) as unknown as (buf: Buffer) => Promise<Buffer>) : null;
@@ -17,6 +17,14 @@ const MAX_CONTENT_ENCODING_LAYERS = 5;
 const MAX_DECOMPRESSION_RATIO = 100;
 /** D1: Minimum compressed size before ratio check applies (avoids false positives on tiny payloads). */
 const MIN_SIZE_FOR_RATIO_CHECK = 1024;
+/**
+ * Security: absolute per-layer decompression output cap (256 MiB). The ratio
+ * check alone is insufficient because zlib fully materialises output in memory
+ * before the ratio is computed; a "bomb" could exhaust memory first. Passing
+ * maxOutputLength makes zlib abort (ERR_BUFFER_TOO_LARGE) instead.
+ */
+const MAX_DECOMPRESSED_BYTES = 256 * 1024 * 1024;
+const ZLIB_LIMIT = { maxOutputLength: MAX_DECOMPRESSED_BYTES } as const;
 
 function parseEncodings(contentEncoding: string): string[] {
   const encodings = contentEncoding
@@ -35,13 +43,13 @@ async function decompressSingle(body: Buffer, encoding: string): Promise<Buffer>
   switch (encoding) {
     case "gzip":
     case "x-gzip":
-      return gunzipAsync(body) as Promise<Buffer>;
+      return gunzipAsync(body, ZLIB_LIMIT) as Promise<Buffer>;
 
     case "deflate":
-      return inflateAsync(body) as Promise<Buffer>;
+      return inflateAsync(body, ZLIB_LIMIT) as Promise<Buffer>;
 
     case "br":
-      return brotliDecompressAsync(body) as Promise<Buffer>;
+      return brotliDecompressAsync(body, ZLIB_LIMIT) as Promise<Buffer>;
 
     case "zstd":
       if (zstdDecompressAsync) {

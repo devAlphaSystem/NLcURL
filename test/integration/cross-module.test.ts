@@ -6,7 +6,6 @@ import { CookieJar } from "../../src/cookies/jar.js";
 import { CacheStore, parseCacheControl } from "../../src/cache/store.js";
 import { AltSvcStore } from "../../src/http/alt-svc.js";
 import { InterceptorChain } from "../../src/middleware/interceptor.js";
-import { RateLimiter } from "../../src/middleware/rate-limiter.js";
 import { DNSCache } from "../../src/dns/cache.js";
 import { parseRetryAfter } from "../../src/middleware/retry-after.js";
 import { computeReferrer, parseReferrerPolicy } from "../../src/http/referrer-policy.js";

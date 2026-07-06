@@ -281,6 +281,7 @@ export class ProtocolNegotiator {
         family: request.dnsFamily,
         timeout: tcpTimeout,
         signal: request.signal,
+        blockPrivateIPs: request.blockPrivateIPs,
       });
       dnsTimeMs = heb.dnsTimeMs;
       tlsOptions.socket = heb.socket;

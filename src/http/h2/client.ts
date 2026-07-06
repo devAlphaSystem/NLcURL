@@ -39,7 +39,7 @@ export class H2Client {
 
   private nextStreamId = 1;
   private streams = new Map<number, H2Stream>();
-  private readBuffer = Buffer.alloc(0);
+  private readBuffer: Buffer = Buffer.alloc(0);
   private prefaceSent = false;
   private _closed = false;
   private _goawayReceived = false;
@@ -422,7 +422,11 @@ export class H2Client {
   }
 
   private onData(chunk: Buffer): void {
-    this.readBuffer = Buffer.concat([this.readBuffer, chunk]);
+    if (this.readBuffer.length === 0) {
+      this.readBuffer = chunk;
+    } else {
+      this.readBuffer = Buffer.concat([this.readBuffer, chunk]);
+    }
     this.processFrames();
   }
 

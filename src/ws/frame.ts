@@ -74,14 +74,54 @@ export function encodeFrame(opcode: Opcode, payload: Buffer, mask = true, rsv1 =
     maskKey.copy(frame, offset);
     offset += 4;
 
-    for (let i = 0; i < payloadLen; i++) {
-      frame[offset + i] = payload[i]! ^ maskKey[i & 3]!;
-    }
+    payload.copy(frame, offset);
+    maskPayload(frame, offset, payloadLen, maskKey);
   } else {
     payload.copy(frame, offset);
   }
 
   return frame;
+}
+
+/**
+ * XOR-mask a payload region in place, processing 4 bytes per iteration
+ * where alignment allows (RFC 6455 §5.3).
+ *
+ * @param {Buffer} buf - Buffer containing the payload.
+ * @param {number} start - Byte offset where the payload begins.
+ * @param {number} length - Payload length in bytes.
+ * @param {Buffer} maskKey - 4-byte masking key.
+ */
+function maskPayload(buf: Buffer, start: number, length: number, maskKey: Buffer): void {
+  let i = 0;
+
+  const misalign = (buf.byteOffset + start) & 3;
+  if (misalign !== 0 || length < 4) {
+    const head = Math.min(length, misalign === 0 ? 0 : 4 - misalign);
+    for (; i < head; i++) {
+      buf[start + i] = buf[start + i]! ^ maskKey[i & 3]!;
+    }
+  }
+
+  const wordCount = (length - i) >> 2;
+  if (wordCount > 0) {
+    const maskScratch = new Uint8Array(4);
+    maskScratch[0] = maskKey[i & 3]!;
+    maskScratch[1] = maskKey[(i + 1) & 3]!;
+    maskScratch[2] = maskKey[(i + 2) & 3]!;
+    maskScratch[3] = maskKey[(i + 3) & 3]!;
+    const mask32 = new Uint32Array(maskScratch.buffer)[0]!;
+
+    const words = new Uint32Array(buf.buffer, buf.byteOffset + start + i, wordCount);
+    for (let w = 0; w < wordCount; w++) {
+      words[w] = words[w]! ^ mask32;
+    }
+    i += wordCount << 2;
+  }
+
+  for (; i < length; i++) {
+    buf[start + i] = buf[start + i]! ^ maskKey[i & 3]!;
+  }
 }
 
 /** Incremental parser that reassembles WebSocket frames from raw data. */

@@ -699,6 +699,12 @@ function verifyCertificateChain(certs: Buffer[], hostname: string): void {
   for (let i = 0; i < x509Certs.length - 1; i++) {
     const cert = x509Certs[i]!;
     const issuer = x509Certs[i + 1]!;
+    if (issuer.ca !== true) {
+      throw new TLSError("Certificate chain verification failed: issuer is not a CA", AlertDescription.BAD_CERTIFICATE);
+    }
+    if (now < new Date(issuer.validFrom) || now > new Date(issuer.validTo)) {
+      throw new TLSError("Intermediate certificate has expired or is not yet valid", AlertDescription.CERTIFICATE_EXPIRED);
+    }
     if (!cert.checkIssued(issuer)) {
       throw new TLSError("Certificate chain verification failed: issuer mismatch", AlertDescription.UNKNOWN_CA);
     }

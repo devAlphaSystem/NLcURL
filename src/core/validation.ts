@@ -22,8 +22,12 @@ const DANGEROUS_PORTS = new Set([1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25
 /**
  * Check if an IP address (v4 or v6) is in a private/reserved range.
  * This covers RFC 1918, RFC 4193, loopback, link-local, broadcast, etc.
+ *
+ * Exported so that connection-time resolved addresses can be validated
+ * (defense against DNS-rebinding SSRF, where a public hostname resolves
+ * to a private/internal address).
  */
-function isPrivateIP(ip: string): boolean {
+export function isPrivateIP(ip: string): boolean {
   if (net.isIPv4(ip)) {
     const parts = ip.split(".").map(Number);
     const [a, b] = parts;
@@ -44,13 +48,19 @@ function isPrivateIP(ip: string): boolean {
   }
 
   if (net.isIPv6(ip)) {
-    const normalized = ip.toLowerCase();
+    let normalized = ip.toLowerCase();
+    const zone = normalized.indexOf("%");
+    if (zone !== -1) normalized = normalized.slice(0, zone);
+
     if (normalized === "::1") return true;
     if (normalized === "::") return true;
-    if (normalized.startsWith("fe80:")) return true;
+    if (/^fe[89ab][0-9a-f]:/.test(normalized)) return true;
+    if (/^fe[cdef][0-9a-f]:/.test(normalized)) return true;
     if (normalized.startsWith("fc") || normalized.startsWith("fd")) return true;
-    if (normalized.startsWith("::ffff:")) {
-      const inner = normalized.slice(7);
+    if (normalized.startsWith("64:ff9b:")) return true;
+    if (normalized.startsWith("2002:")) return true;
+    if (normalized.startsWith("::ffff:") || normalized.startsWith("::")) {
+      const inner = normalized.slice(normalized.lastIndexOf(":") + 1);
       if (net.isIPv4(inner)) return isPrivateIP(inner);
     }
     return false;

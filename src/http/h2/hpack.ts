@@ -163,6 +163,19 @@ function decodeString(data: Buffer, offset: number): { value: string; bytesRead:
   return { value: str, bytesRead: intBytes + length };
 }
 
+const STATIC_NAME_INDEX = new Map<string, number>();
+const STATIC_FULL_INDEX = new Map<string, number>();
+for (let i = 1; i < STATIC_TABLE.length; i++) {
+  const [name, value] = STATIC_TABLE[i]!;
+  const key = `${name}\0${value}`;
+  if (!STATIC_FULL_INDEX.has(key)) {
+    STATIC_FULL_INDEX.set(key, i);
+  }
+  if (!STATIC_NAME_INDEX.has(name)) {
+    STATIC_NAME_INDEX.set(name, i);
+  }
+}
+
 /** HPACK header compression encoder for HTTP/2. */
 export class HPACKEncoder {
   private dynamicTable: DynamicTable;
@@ -176,19 +189,8 @@ export class HPACKEncoder {
    */
   constructor(tableSize: number = 4096) {
     this.dynamicTable = new DynamicTable(tableSize);
-
-    this.staticIndex = new Map();
-    this.staticFullIndex = new Map();
-    for (let i = 1; i < STATIC_TABLE.length; i++) {
-      const [name, value] = STATIC_TABLE[i]!;
-      const key = `${name}\0${value}`;
-      if (!this.staticFullIndex.has(key)) {
-        this.staticFullIndex.set(key, i);
-      }
-      if (!this.staticIndex.has(name)) {
-        this.staticIndex.set(name, i);
-      }
-    }
+    this.staticIndex = STATIC_NAME_INDEX;
+    this.staticFullIndex = STATIC_FULL_INDEX;
   }
 
   /**
@@ -627,27 +629,44 @@ const HUFFMAN_TABLE: ReadonlyArray<[number, number]> = [
   [0x3fffffff, 30],
 ];
 
+const HUFFMAN_CODES = new Float64Array(256);
+const HUFFMAN_LENS = new Uint8Array(256);
+for (let i = 0; i < 256; i++) {
+  HUFFMAN_CODES[i] = HUFFMAN_TABLE[i]![0];
+  HUFFMAN_LENS[i] = HUFFMAN_TABLE[i]![1];
+}
+const POW2 = new Float64Array(38);
+for (let i = 0; i < 38; i++) {
+  POW2[i] = 2 ** i;
+}
+
 function huffmanEncode(input: Buffer): Buffer {
-  let bits = 0n;
-  let bitLen = 0;
+  let totalBits = 0;
+  for (let i = 0; i < input.length; i++) {
+    totalBits += HUFFMAN_LENS[input[i]!]!;
+  }
+
+  const result = Buffer.allocUnsafe((totalBits + 7) >> 3);
+  let acc = 0;
+  let accBits = 0;
+  let pos = 0;
 
   for (let i = 0; i < input.length; i++) {
-    const [code, codeLen] = HUFFMAN_TABLE[input[i]!]!;
-    bits = (bits << BigInt(codeLen)) | BigInt(code);
-    bitLen += codeLen;
+    const byte = input[i]!;
+    acc = acc * POW2[HUFFMAN_LENS[byte]!]! + HUFFMAN_CODES[byte]!;
+    accBits += HUFFMAN_LENS[byte]!;
+    while (accBits >= 8) {
+      accBits -= 8;
+      const p = POW2[accBits]!;
+      const shifted = Math.floor(acc / p);
+      result[pos++] = shifted & 0xff;
+      acc -= shifted * p;
+    }
   }
 
-  const padding = (8 - (bitLen % 8)) % 8;
-  if (padding > 0) {
-    bits = (bits << BigInt(padding)) | ((1n << BigInt(padding)) - 1n);
-    bitLen += padding;
-  }
-
-  const byteLen = bitLen / 8;
-  const result = Buffer.alloc(Number(byteLen));
-  for (let i = Number(byteLen) - 1; i >= 0; i--) {
-    result[i] = Number(bits & 0xffn);
-    bits >>= 8n;
+  if (accBits > 0) {
+    const padding = 8 - accBits;
+    result[pos++] = ((acc << padding) | ((1 << padding) - 1)) & 0xff;
   }
 
   return result;
@@ -683,7 +702,9 @@ const HUFFMAN_TREE = buildHuffmanTree();
 
 function huffmanDecode(input: Buffer): Buffer {
   const MAX_HUFFMAN_OUTPUT = 65536;
-  const output: number[] = [];
+  const maxOut = Math.min(Math.ceil((input.length * 8) / 5), MAX_HUFFMAN_OUTPUT + 1);
+  const output = Buffer.allocUnsafe(maxOut);
+  let outLen = 0;
   let node = HUFFMAN_TREE;
 
   for (let i = 0; i < input.length; i++) {
@@ -694,9 +715,9 @@ function huffmanDecode(input: Buffer): Buffer {
         throw new Error("HPACK: invalid Huffman code");
       }
       if (node.value !== undefined) {
-        if (node.value === 256) return Buffer.from(output);
-        output.push(node.value);
-        if (output.length > MAX_HUFFMAN_OUTPUT) {
+        if (node.value === 256) return Buffer.from(output.subarray(0, outLen));
+        output[outLen++] = node.value;
+        if (outLen > MAX_HUFFMAN_OUTPUT) {
           throw new Error("HPACK: Huffman decoded output exceeds maximum size");
         }
         node = HUFFMAN_TREE;
@@ -704,5 +725,5 @@ function huffmanDecode(input: Buffer): Buffer {
     }
   }
 
-  return Buffer.from(output);
+  return Buffer.from(output.subarray(0, outLen));
 }

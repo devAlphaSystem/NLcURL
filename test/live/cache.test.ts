@@ -12,6 +12,7 @@ import { createSession, CacheStore } from "../../src/index.js";
 import { LIVE_TIMEOUT, assertOk } from "./helpers.js";
 
 const HTTPBIN = "https://httpbin.org";
+const CACHE_TTL_SECONDS = 3600;
 
 describe("HTTP cache with Cache-Control", { timeout: LIVE_TIMEOUT }, () => {
   it("caches a response with max-age and serves from cache", async () => {
@@ -20,12 +21,15 @@ describe("HTTP cache with Cache-Control", { timeout: LIVE_TIMEOUT }, () => {
     });
 
     try {
-      const resp1 = await session.get(`${HTTPBIN}/cache/60`);
+      const cacheUrl = `${HTTPBIN}/cache/${CACHE_TTL_SECONDS}`;
+      const resp1 = await session.get(cacheUrl);
       assertOk(resp1, "First request");
 
-      const resp2 = await session.get(`${HTTPBIN}/cache/60`);
+      const resp2 = await session.get(cacheUrl);
       assertOk(resp2, "Second request (potentially cached)");
 
+      assert.ok(resp2.headers["age"] !== undefined, "Expected second response to be served from cache");
+      assert.equal(resp2.timings.total, 0);
       assert.equal(resp1.text(), resp2.text());
     } finally {
       session.close();

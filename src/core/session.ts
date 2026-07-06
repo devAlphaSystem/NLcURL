@@ -528,6 +528,8 @@ export class NLcURLSession {
       throwOnError: input.throwOnError ?? cfg.throwOnError,
       onUploadProgress: input.onUploadProgress,
       onDownloadProgress: input.onDownloadProgress,
+      blockPrivateIPs: input.blockPrivateIPs ?? cfg.blockPrivateIPs,
+      blockDangerousPorts: input.blockDangerousPorts ?? cfg.blockDangerousPorts,
     };
   }
 

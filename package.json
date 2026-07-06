@@ -1,7 +1,7 @@
 {
   "name": "nlcurl",
-  "version": "0.14.0",
-  "updated": "2026.04.08.0855",
+  "version": "0.15.0",
+  "updated": "2026.07.06.0041",
   "description": "Next-level HTTP client with native TLS fingerprint impersonation. Pure TypeScript, zero dependencies.",
   "author": "devAlphaSystem",
   "license": "MIT",
@@ -55,9 +55,9 @@
     "request"
   ],
   "devDependencies": {
-    "@types/node": "^25.5.2",
-    "prettier": "^3.8.1",
-    "tsx": "^4.21.0",
-    "typescript": "^5.9.3"
+    "@types/node": "^26.1.0",
+    "prettier": "^3.9.4",
+    "tsx": "^4.23.0",
+    "typescript": "^6.0.3"
   }
 }

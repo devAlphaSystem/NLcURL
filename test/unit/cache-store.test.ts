@@ -6,6 +6,7 @@
 import { describe, it } from "node:test";
 import { strict as assert } from "node:assert";
 import { CacheStore, parseCacheControl } from "../../src/cache/store.js";
+import { NLcURLResponse } from "../../src/core/response.js";
 
 describe("parseCacheControl", () => {
   it("returns all-false defaults for empty string", () => {
@@ -136,6 +137,47 @@ describe("CacheStore", () => {
     it("delete() returns false when key does not exist", () => {
       const store = new CacheStore();
       assert.equal(store.delete("GET", "https://example.com/nope"), false);
+    });
+  });
+
+  describe("freshness", () => {
+    it("serves a stored max-age response while fresh", () => {
+      const store = new CacheStore();
+      const req = {
+        url: "https://example.com/cacheable",
+        method: "GET" as const,
+        headers: {},
+      };
+      const body = Buffer.from("cached body");
+
+      store.store(
+        req,
+        new NLcURLResponse({
+          status: 200,
+          statusText: "OK",
+          headers: {
+            "cache-control": "public, max-age=3600",
+            date: new Date().toUTCString(),
+            "content-type": "text/plain",
+          },
+          rawBody: body,
+          httpVersion: "h2",
+          url: req.url,
+          redirectCount: 0,
+          timings: { dns: 0, connect: 0, tls: 0, firstByte: 0, total: 10 },
+          request: { url: req.url, method: "GET", headers: req.headers },
+        }),
+      );
+
+      const decision = store.evaluate(req);
+
+      assert.equal(decision.shouldStore, false);
+      assert.ok(decision.serveCached);
+
+      const cached = store.responseFromEntry(decision.serveCached, req);
+      assert.equal(cached.text(), "cached body");
+      assert.equal(cached.timings.total, 0);
+      assert.ok(cached.headers["age"] !== undefined);
     });
   });
 

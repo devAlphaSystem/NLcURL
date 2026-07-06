@@ -3,6 +3,8 @@ import { lookup } from "node:dns/promises";
 import type { DoHResolver } from "../dns/doh-resolver.js";
 import { parseARecord, parseAAAARecord } from "../dns/codec.js";
 import { RTYPE } from "../dns/types.js";
+import { isPrivateIP } from "../core/validation.js";
+import { NLcURLError } from "../core/errors.js";
 
 interface ResolvedAddress {
   address: string;
@@ -25,6 +27,22 @@ export interface HappyEyeballsOptions {
   signal?: AbortSignal;
   /** DNS-over-HTTPS resolver to use instead of system DNS. */
   dohResolver?: DoHResolver;
+  /**
+   * Security: reject connections whose *resolved* address is private/reserved.
+   * Closes the DNS-rebinding SSRF gap where a public hostname resolves to an
+   * internal IP (e.g. 127.0.0.1 or 169.254.169.254). Enforced here because a
+   * URL-string check alone cannot see the address DNS returns.
+   */
+  blockPrivateIPs?: boolean;
+}
+
+/** Security: filter out resolved addresses that fall in private/reserved ranges. */
+function assertPublicAddresses(addresses: ResolvedAddress[], host: string): ResolvedAddress[] {
+  const safe = addresses.filter((a) => !isPrivateIP(a.address));
+  if (safe.length === 0) {
+    throw new NLcURLError(`Blocked connection to "${host}": all resolved addresses are private/reserved (SSRF protection)`, "ERR_BLOCKED_ADDRESS");
+  }
+  return safe;
 }
 
 /** Outcome of a Happy Eyeballs connection attempt. */
@@ -49,10 +67,13 @@ export interface HappyEyeballsResult {
  * @returns {Promise<HappyEyeballsResult>} Connected socket and connection metadata.
  */
 export async function happyEyeballsConnect(options: HappyEyeballsOptions): Promise<HappyEyeballsResult> {
-  const { host, port, family, timeout, signal, dohResolver } = options;
+  const { host, port, family, timeout, signal, dohResolver, blockPrivateIPs } = options;
 
   const ipVersion = net.isIP(host);
   if (ipVersion) {
+    if (blockPrivateIPs && isPrivateIP(host)) {
+      throw new NLcURLError(`Blocked connection to private/reserved IP address "${host}" (SSRF protection)`, "ERR_BLOCKED_ADDRESS");
+    }
     const socket = await raceTcpConnections([{ address: host, family: ipVersion }], port, timeout, signal);
     return { socket: socket.socket, address: host, family: ipVersion, dnsTimeMs: 0 };
   }
@@ -71,6 +92,10 @@ export async function happyEyeballsConnect(options: HappyEyeballsOptions): Promi
     const err = new Error(`getaddrinfo ENOTFOUND ${host}`) as NodeJS.ErrnoException;
     err.code = "ENOTFOUND";
     throw err;
+  }
+
+  if (blockPrivateIPs) {
+    addresses = assertPublicAddresses(addresses, host);
   }
 
   const sorted = family ? addresses : interleaveAddressFamilies(addresses);

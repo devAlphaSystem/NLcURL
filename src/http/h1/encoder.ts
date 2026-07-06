@@ -1,5 +1,4 @@
 import type { NLcURLRequest, RequestBody } from "../../core/request.js";
-import type { Duplex } from "node:stream";
 import { FormData } from "../form-data.js";
 import { validateHeaderName, validateHeaderValue } from "../../core/validation.js";
 
@@ -63,6 +62,13 @@ export function encodeRequest(request: NLcURLRequest, defaultHeaders: Array<[str
       } else if (typeof request.body === "string") {
         headerMap.set("content-type", "text/plain; charset=utf-8");
       }
+    }
+  }
+
+  if (headerMap.has("transfer-encoding")) {
+    const te = headerMap.get("transfer-encoding")!.toLowerCase();
+    if (te.includes("chunked")) {
+      headerMap.delete("content-length");
     }
   }
 
