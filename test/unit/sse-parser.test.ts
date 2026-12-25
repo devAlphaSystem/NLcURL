@@ -278,6 +278,31 @@ describe("SSEParser", () => {
         }
       }, /maximum size/);
     });
+
+    it("parses many short events passed in one call", () => {
+      parser.feed("data: line\n\n".repeat(8000));
+      let count = 0;
+      while (parser.pull() !== null) count++;
+      assert.equal(count, 8000);
+    });
+
+    it("rejects a long line that arrives in several chunks", () => {
+      assert.throws(() => {
+        for (let i = 0; i < 10; i++) parser.feed("x".repeat(10000));
+      }, /maximum length/);
+    });
+
+    it("rejects a long line after a short event", () => {
+      assert.throws(() => parser.feed("data: short\n\n" + "x".repeat(65537) + "\n"), /maximum length/);
+    });
+
+    it("does not repeat buffered text after a long line is rejected", () => {
+      parser.feed("data: once");
+      assert.throws(() => parser.feed("\n\n" + "x".repeat(65537)), /maximum length/);
+      parser.feed("\n\n");
+      assert.equal(parser.pull()!.data, "once");
+      assert.equal(parser.pull(), null);
+    });
   });
 
   describe("parseSSEStream", () => {
@@ -331,6 +356,25 @@ describe("SSEParser", () => {
 
       assert.equal(events.length, 1);
       assert.equal(events[0]!.data, "buf");
+    });
+
+    it("decodes text split at every byte position", async () => {
+      const bytes = Buffer.from("\ufeffdata: h\u00e9llo \u20ac\u{1f600}\n\n");
+      for (let i = 0; i <= bytes.length; i++) {
+        const events = [];
+        for await (const event of parseSSEStream(Readable.from([bytes.subarray(0, i), bytes.subarray(i)]))) {
+          events.push(event.data);
+        }
+        assert.deepEqual(events, ["h\u00e9llo \u20ac\u{1f600}"], `split at byte ${i}`);
+      }
+    });
+
+    it("yields the last event when the stream ends inside a character", async () => {
+      const events = [];
+      for await (const event of parseSSEStream(Readable.from([Buffer.from("data: a\u20ac").subarray(0, -1)]))) {
+        events.push(event.data);
+      }
+      assert.deepEqual(events, ["a\ufffd"]);
     });
 
     it("yields nothing for empty stream", async () => {

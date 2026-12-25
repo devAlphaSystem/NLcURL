@@ -1,13 +1,13 @@
-import type { Duplex } from "node:stream";
-import { PassThrough } from "node:stream";
+import type { Duplex, PassThrough, Readable } from "node:stream";
 import type { NLcURLRequest, RequestTimings } from "../../core/request.js";
 import { NLcURLResponse } from "../../core/response.js";
 import { HTTPError, TimeoutError, ProtocolError } from "../../core/errors.js";
-import { decompressBody, createDecompressStream } from "../../utils/encoding.js";
+import { decompressBody } from "../../utils/encoding.js";
 import type { H2Profile } from "../../fingerprints/types.js";
 import { HPACKEncoder, HPACKDecoder } from "./hpack.js";
-import { readFrame, writeFrame, buildSettingsFrame, buildWindowUpdateFrame, buildHeadersFrame, buildDataFrame, buildPingFrame, buildGoawayFrame, buildRstStreamFrame, H2_PREFACE, FrameType, Flags, type H2Frame } from "./frames.js";
-import { drainReadableStream } from "../h1/encoder.js";
+import { readFrame, writeFrame, buildSettingsFrame, buildWindowUpdateFrame, buildHeadersFrame, buildDataFrame, buildPingFrame, buildGoawayFrame, buildRstStreamFrame, H2_PREFACE, FrameType, Flags, ErrorCode, type H2Frame } from "./frames.js";
+import { serializeBody, defaultContentType } from "../h1/encoder.js";
+import { createBodyStream, readableBody, responseTimeout } from "../body-stream.js";
 
 interface H2Stream {
   id: number;
@@ -22,6 +22,7 @@ interface H2Stream {
   timings: Partial<RequestTimings>;
   timer?: ReturnType<typeof setTimeout>;
   bodyStream?: PassThrough;
+  responseResolved?: boolean;
   sendTimestamp: number;
 }
 
@@ -70,6 +71,9 @@ export class H2Client {
   /** Callback invoked when the connection is closed. */
   onClose?: () => void;
 
+  /** Callback invoked when the server ends or resets a stream. */
+  onStreamEnd?: () => void;
+
   /**
    * Create a new HTTP/2 client.
    *
@@ -98,6 +102,11 @@ export class H2Client {
   /** Whether the client connection has been closed. */
   get isClosed(): boolean {
     return this._closed;
+  }
+
+  /** Whether any request is still waiting for the end of its response. */
+  get hasOpenStreams(): boolean {
+    return this.streams.size > 0;
   }
 
   /** Send the HTTP/2 connection preface and initial SETTINGS. */
@@ -173,16 +182,14 @@ export class H2Client {
       }
     }
 
+    const headers = this.buildRequestHeaders(req);
+    const bodyBuf = serializeBody(req.body ?? null);
+
     const streamId = this.nextStreamId;
     if (streamId > 0x7fffffff) {
       throw new ProtocolError("HTTP/2 stream ID exhausted; open a new connection");
     }
     this.nextStreamId += 2;
-
-    let preparedBody = req.body;
-    if (preparedBody instanceof ReadableStream) {
-      preparedBody = await drainReadableStream(preparedBody);
-    }
 
     return new Promise<NLcURLResponse>((resolve, reject) => {
       const h2stream: H2Stream = {
@@ -203,31 +210,15 @@ export class H2Client {
       this.streamRecvWindows.set(streamId, this.initialStreamRecvWindow);
       this.streamSendWindows.set(streamId, this.initialStreamSendWindow);
 
-      const headers = this.buildRequestHeaders(req);
       const headerBlock = this.encoder.encode(headers);
 
-      const hasBody = preparedBody !== undefined && preparedBody !== null && req.method !== "GET" && req.method !== "HEAD";
+      this.write(buildHeadersFrame(streamId, headerBlock, bodyBuf.length === 0, true));
 
-      this.write(buildHeadersFrame(streamId, headerBlock, !hasBody, true));
-
-      if (hasBody) {
-        const bodyBuf = serializeBody(preparedBody!);
+      if (bodyBuf.length > 0) {
         this.sendDataWithFlowControl(streamId, bodyBuf, true);
       }
 
-      const timeout = req.timeout;
-      const timeoutMs = typeof timeout === "number" ? timeout : (timeout?.total ?? timeout?.response ?? 0);
-      if (timeoutMs > 0) {
-        h2stream.timer = setTimeout(() => {
-          if (this.streams.has(streamId)) {
-            this.streams.delete(streamId);
-            this.streamRecvWindows.delete(streamId);
-            this.streamSendWindows.delete(streamId);
-            this.pendingSendData.delete(streamId);
-            reject(new TimeoutError("HTTP/2 request timed out", "response"));
-          }
-        }, timeoutMs);
-      }
+      this.startTimer(h2stream);
     });
   }
 
@@ -252,19 +243,17 @@ export class H2Client {
       }
     }
 
+    const headers = this.buildRequestHeaders(req);
+    const bodyBuf = serializeBody(req.body ?? null);
+
     const streamId = this.nextStreamId;
     if (streamId > 0x7fffffff) {
       throw new ProtocolError("HTTP/2 stream ID exhausted; open a new connection");
     }
     this.nextStreamId += 2;
 
-    let preparedBody = req.body;
-    if (preparedBody instanceof ReadableStream) {
-      preparedBody = await drainReadableStream(preparedBody);
-    }
-
     return new Promise<NLcURLResponse>((resolve, reject) => {
-      const bodyStream = new PassThrough();
+      const bodyStream = createBodyStream();
 
       const h2stream: H2Stream = {
         id: streamId,
@@ -275,7 +264,10 @@ export class H2Client {
         dataChunks: [],
         endStream: false,
         resolve: (_resp: NLcURLResponse) => {},
-        reject,
+        reject: (err: Error) => {
+          bodyStream.destroy(err);
+          reject(err);
+        },
         timings,
         bodyStream,
         sendTimestamp: Date.now(),
@@ -285,15 +277,11 @@ export class H2Client {
       this.streamRecvWindows.set(streamId, this.initialStreamRecvWindow);
       this.streamSendWindows.set(streamId, this.initialStreamSendWindow);
 
-      const headers = this.buildRequestHeaders(req);
       const headerBlock = this.encoder.encode(headers);
 
-      const hasBody = preparedBody !== undefined && preparedBody !== null && req.method !== "GET" && req.method !== "HEAD";
+      this.write(buildHeadersFrame(streamId, headerBlock, bodyBuf.length === 0, true));
 
-      this.write(buildHeadersFrame(streamId, headerBlock, !hasBody, true));
-
-      if (hasBody) {
-        const bodyBuf = serializeBody(preparedBody!);
+      if (bodyBuf.length > 0) {
         this.sendDataWithFlowControl(streamId, bodyBuf, true);
       }
 
@@ -301,20 +289,7 @@ export class H2Client {
         resolve(resp);
       };
 
-      const timeout = req.timeout;
-      const timeoutMs = typeof timeout === "number" ? timeout : (timeout?.total ?? timeout?.response ?? 0);
-      if (timeoutMs > 0) {
-        h2stream.timer = setTimeout(() => {
-          if (this.streams.has(streamId)) {
-            this.streams.delete(streamId);
-            this.streamRecvWindows.delete(streamId);
-            this.streamSendWindows.delete(streamId);
-            this.pendingSendData.delete(streamId);
-            bodyStream.destroy(new TimeoutError("HTTP/2 request timed out", "response"));
-            reject(new TimeoutError("HTTP/2 request timed out", "response"));
-          }
-        }, timeoutMs);
-      }
+      this.startTimer(h2stream);
     });
   }
 
@@ -337,11 +312,16 @@ export class H2Client {
 
   /** Immediately destroy the underlying stream. */
   destroy(): void {
+    this.fail(new ProtocolError("HTTP/2 connection destroyed"));
+  }
+
+  /** Destroy the connection and reject every open request with the error. */
+  private fail(err: Error): void {
     this._closed = true;
     this.stream.destroy();
     for (const [, s] of this.streams) {
       if (s.timer) clearTimeout(s.timer);
-      s.reject(new ProtocolError("HTTP/2 connection destroyed"));
+      s.reject(err);
     }
     this.streams.clear();
     this.streamRecvWindows.clear();
@@ -402,6 +382,11 @@ export class H2Client {
       }
     }
 
+    const contentType = defaultContentType(req.body ?? null);
+    if (contentType && !seen.has("content-type")) {
+      headers.push(["content-type", contentType]);
+    }
+
     if (this.serverMaxHeaderListSize !== Infinity) {
       let totalSize = 0;
       for (const [name, value] of headers) {
@@ -427,7 +412,12 @@ export class H2Client {
     } else {
       this.readBuffer = Buffer.concat([this.readBuffer, chunk]);
     }
-    this.processFrames();
+    try {
+      this.processFrames();
+    } catch (err) {
+      if (!(err instanceof ProtocolError)) throw err;
+      this.fail(err);
+    }
   }
 
   private processFrames(): void {
@@ -458,34 +448,26 @@ export class H2Client {
         if (!(frame.flags & Flags.ACK)) {
           this.applyServerSettings(frame.payload);
           this.write(buildSettingsFrame([], true));
+          this.flushPendingSendData(0);
         }
         break;
 
       case FrameType.HEADERS: {
-        const s = this.streams.get(frame.streamId);
-        if (!s) break;
-
         let headerPayload = frame.payload;
         if (frame.flags & Flags.PADDED) {
           if (headerPayload.length < 1) {
-            s.reject(new ProtocolError("HEADERS frame with PADDED flag but no pad length"));
-            this.streams.delete(frame.streamId);
-            break;
+            throw new ProtocolError("HEADERS frame with PADDED flag but no pad length", ErrorCode.PROTOCOL_ERROR);
           }
           const padLength = headerPayload[0]!;
           if (padLength >= headerPayload.length) {
-            s.reject(new ProtocolError("HEADERS pad length exceeds payload"));
-            this.streams.delete(frame.streamId);
-            break;
+            throw new ProtocolError("HEADERS pad length exceeds payload", ErrorCode.PROTOCOL_ERROR);
           }
           headerPayload = headerPayload.subarray(1, headerPayload.length - padLength);
         }
 
         if (frame.flags & Flags.PRIORITY) {
           if (headerPayload.length < 5) {
-            s.reject(new ProtocolError("HEADERS frame with PRIORITY but insufficient data"));
-            this.streams.delete(frame.streamId);
-            break;
+            throw new ProtocolError("HEADERS frame with PRIORITY but insufficient data", ErrorCode.PROTOCOL_ERROR);
           }
           headerPayload = headerPayload.subarray(5);
         }
@@ -497,7 +479,7 @@ export class H2Client {
           break;
         }
 
-        this.processDecodedHeaders(s, headerPayload, frame.flags);
+        this.processHeaderBlock(frame.streamId, headerPayload, frame.flags);
         break;
       }
 
@@ -532,21 +514,20 @@ export class H2Client {
         }
 
         if (frame.flags & Flags.END_HEADERS) {
-          const s = this.streams.get(this.pendingHeaderStreamId);
           const headerBlock = this.pendingHeaderBlock;
           const flags = this.pendingHeaderFlags;
           this.pendingHeaderStreamId = null;
           this.pendingHeaderBlock = null;
           this.pendingHeaderFlags = 0;
 
-          if (s) {
-            this.processDecodedHeaders(s, headerBlock, flags);
-          }
+          this.processHeaderBlock(frame.streamId, headerBlock, flags);
         }
         break;
       }
 
       case FrameType.DATA: {
+        this.consumeRecvWindow(frame.streamId, frame.payload.length);
+
         const s = this.streams.get(frame.streamId);
         if (!s) break;
 
@@ -554,13 +535,13 @@ export class H2Client {
         if (frame.flags & Flags.PADDED) {
           if (dataPayload.length < 1) {
             s.reject(new ProtocolError("DATA frame with PADDED flag but no pad length"));
-            this.streams.delete(frame.streamId);
+            this.removeStream(s);
             break;
           }
           const padLength = dataPayload[0]!;
           if (padLength >= dataPayload.length) {
             s.reject(new ProtocolError("DATA pad length exceeds payload"));
-            this.streams.delete(frame.streamId);
+            this.removeStream(s);
             break;
           }
           dataPayload = dataPayload.subarray(1, dataPayload.length - padLength);
@@ -573,8 +554,6 @@ export class H2Client {
           s.dataChunks.push(data);
         }
 
-        this.consumeRecvWindow(frame.streamId, frame.payload.length);
-
         if (frame.flags & Flags.END_STREAM) {
           void this.finalizeStream(s);
         }
@@ -582,6 +561,7 @@ export class H2Client {
       }
 
       case FrameType.RST_STREAM: {
+        requireLength(frame, "RST_STREAM", frame.payload.length === 4);
         const now = Date.now();
         this.rstStreamTimestamps.push(now);
         while (this.rstStreamTimestamps.length > 0 && this.rstStreamTimestamps[0]! < now - 1000) {
@@ -604,15 +584,11 @@ export class H2Client {
 
         const s = this.streams.get(frame.streamId);
         if (s) {
-          if (s.timer) clearTimeout(s.timer);
-          this.streams.delete(frame.streamId);
-          this.streamRecvWindows.delete(frame.streamId);
-          this.streamSendWindows.delete(frame.streamId);
-          this.pendingSendData.delete(frame.streamId);
+          this.removeStream(s);
           const errorCode = frame.payload.readUInt32BE(0);
           const err = new ProtocolError(`HTTP/2 stream reset: error code ${errorCode}`, errorCode);
-          if (s.bodyStream) s.bodyStream.destroy(err);
           s.reject(err);
+          this.checkGoawayDrain();
         }
         break;
       }
@@ -635,6 +611,7 @@ export class H2Client {
         break;
 
       case FrameType.GOAWAY: {
+        requireLength(frame, "GOAWAY", frame.payload.length >= 8);
         this._closed = true;
         this._goawayReceived = true;
         const lastStreamId = frame.payload.readUInt32BE(0) & 0x7fffffff;
@@ -657,6 +634,7 @@ export class H2Client {
       }
 
       case FrameType.WINDOW_UPDATE: {
+        requireLength(frame, "WINDOW_UPDATE", frame.payload.length === 4);
         const increment = frame.payload.readUInt32BE(0) & 0x7fffffff;
         if (increment === 0) {
           if (frame.streamId === 0) {
@@ -693,8 +671,19 @@ export class H2Client {
     }
   }
 
-  private processDecodedHeaders(s: H2Stream, headerBlock: Buffer, flags: number): void {
-    const headers = this.decoder.decode(headerBlock);
+  private processHeaderBlock(streamId: number, headerBlock: Buffer, flags: number): void {
+    let headers: Array<[string, string]>;
+    try {
+      headers = this.decoder.decode(headerBlock);
+    } catch (err) {
+      throw new ProtocolError(`Invalid HTTP/2 header block: ${(err as Error).message}`, ErrorCode.COMPRESSION_ERROR, err as Error);
+    }
+
+    const s = this.streams.get(streamId);
+    if (!s) return;
+
+    const informational = headers.some(([name, value]) => name === ":status" && /^1\d\d$/.test(value));
+    if (informational && !(flags & Flags.END_STREAM)) return;
 
     if (s.status === 0) {
       s.timings.firstByte = Date.now() - s.sendTimestamp;
@@ -708,14 +697,14 @@ export class H2Client {
         if (!ALLOWED_RESPONSE_PSEUDOS.has(name)) {
           this.write(buildRstStreamFrame(s.id, 1));
           s.reject(new ProtocolError(`Unknown response pseudo-header: ${name}`));
-          this.streams.delete(s.id);
+          this.removeStream(s);
           return;
         }
         if (name === ":status") {
           if (statusSeen) {
             this.write(buildRstStreamFrame(s.id, 1));
             s.reject(new ProtocolError("Duplicate :status pseudo-header"));
-            this.streams.delete(s.id);
+            this.removeStream(s);
             return;
           }
           statusSeen = true;
@@ -735,7 +724,7 @@ export class H2Client {
     if (!statusSeen && s.status === 0) {
       this.write(buildRstStreamFrame(s.id, 1));
       s.reject(new ProtocolError("Missing required :status pseudo-header"));
-      this.streams.delete(s.id);
+      this.removeStream(s);
       return;
     }
 
@@ -747,10 +736,10 @@ export class H2Client {
   }
 
   private resolveStreamingResponse(s: H2Stream): void {
-    if (s.timer) {
-      clearTimeout(s.timer);
-      s.timer = undefined;
-    }
+    if (s.responseResolved) return;
+    s.responseResolved = true;
+
+    if (!responseTimeout(s.request.timeout).coversBody) clearTimeout(s.timer);
     const responseHeaders: Record<string, string> = {};
     for (const [k, v] of s.responseHeaders) {
       if (!k.startsWith(":")) {
@@ -759,9 +748,15 @@ export class H2Client {
     }
 
     const encoding = s.responseHeaders.get("content-encoding");
-    const decompressor = createDecompressStream(encoding);
-    const outputStream = decompressor ? s.bodyStream!.pipe(decompressor) : s.bodyStream!;
-
+    let outputStream: Readable;
+    try {
+      outputStream = readableBody(s.bodyStream!, encoding);
+    } catch (err) {
+      this.write(buildRstStreamFrame(s.id, 8));
+      this.removeStream(s);
+      s.reject(err as Error);
+      return;
+    }
     const response = new NLcURLResponse({
       status: s.status,
       statusText: "",
@@ -789,13 +784,31 @@ export class H2Client {
     s.resolve(response);
   }
 
-  private async finalizeStream(s: H2Stream): Promise<void> {
-    if (s.timer) clearTimeout(s.timer);
+  /** Limit the time for the response. A streamed body that exceeds the limit fails, and the server is told to stop. */
+  private startTimer(s: H2Stream): void {
+    const { ms } = responseTimeout(s.request.timeout);
+    if (ms <= 0) return;
+    s.timer = setTimeout(() => {
+      if (!this.streams.has(s.id)) return;
+      this.write(buildRstStreamFrame(s.id, ErrorCode.CANCEL));
+      this.removeStream(s);
+      s.reject(new TimeoutError("HTTP/2 request timed out", "response"));
+      this.checkGoawayDrain();
+    }, ms);
+  }
+
+  private removeStream(s: H2Stream): void {
+    clearTimeout(s.timer);
     this.streams.delete(s.id);
     this.streamRecvWindows.delete(s.id);
     this.streamSendWindows.delete(s.id);
     this.pendingSendData.delete(s.id);
     this.releaseStreamSlot();
+    this.onStreamEnd?.();
+  }
+
+  private async finalizeStream(s: H2Stream): Promise<void> {
+    this.removeStream(s);
 
     if (s.bodyStream) {
       if (s.status > 0) {
@@ -811,8 +824,10 @@ export class H2Client {
     let body: Buffer;
     try {
       body = encoding ? await decompressBody(rawBody, encoding) : rawBody;
-    } catch {
-      body = rawBody;
+    } catch (err) {
+      s.reject(err as Error);
+      this.checkGoawayDrain();
+      return;
     }
 
     const responseHeaders: Record<string, string> = {};
@@ -1023,7 +1038,6 @@ export class H2Client {
           pending.shift();
         } else {
           item.data = remaining;
-          break;
         }
       }
 
@@ -1034,21 +1048,8 @@ export class H2Client {
   }
 }
 
-function serializeBody(body: import("../../core/request.js").RequestBody): Buffer {
-  if (body === null || body === undefined) return Buffer.alloc(0);
-  if (Buffer.isBuffer(body)) return body;
-  if (typeof body === "string") return Buffer.from(body, "utf-8");
-  if (body instanceof URLSearchParams) {
-    return Buffer.from(body.toString(), "utf-8");
+function requireLength(frame: H2Frame, name: string, valid: boolean): void {
+  if (!valid) {
+    throw new ProtocolError(`HTTP/2 ${name} frame has an invalid length of ${frame.payload.length} bytes`, ErrorCode.FRAME_SIZE_ERROR);
   }
-  if (typeof body === "object" && "encode" in body && typeof (body as { encode: unknown }).encode === "function") {
-    return (body as { encode(): Buffer }).encode();
-  }
-  if (body instanceof ReadableStream) {
-    throw new Error("ReadableStream body must be pre-drained before H2 serialization");
-  }
-  if (typeof body === "object") {
-    return Buffer.from(JSON.stringify(body), "utf-8");
-  }
-  return Buffer.alloc(0);
 }

@@ -2,7 +2,7 @@ import * as tls from "node:tls";
 import { Duplex } from "node:stream";
 import type { ITLSEngine, TLSConnectOptions, TLSConnectionInfo, TLSSocket } from "./types.js";
 import type { BrowserProfile } from "../fingerprints/types.js";
-import { CipherSuite, NamedGroup, SignatureScheme } from "./constants.js";
+import { AlertDescription, CipherSuite, NamedGroup, SignatureScheme } from "./constants.js";
 import { TLSError } from "../core/errors.js";
 import { TLSSessionCache } from "./session-cache.js";
 import { verifyPinnedPublicKey } from "./pin-verification.js";
@@ -159,7 +159,7 @@ export class NodeTLSEngine implements ITLSEngine {
         (tlsOpts as Record<string, unknown>)["cipherSuites"] = ciphersuites;
         tlsOpts.ecdhCurve = buildEcdhCurve(profile.tls.supportedGroups);
         tlsOpts.sigalgs = buildSigalgs(profile.tls.signatureAlgorithms);
-        tlsOpts.ALPNProtocols = profile.tls.alpnProtocols;
+        tlsOpts.ALPNProtocols = options.alpnProtocols ?? profile.tls.alpnProtocols;
       }
 
       if (options.socket) {
@@ -278,7 +278,8 @@ export class NodeTLSEngine implements ITLSEngine {
         if (timer) clearTimeout(timer);
         const e = err as NodeJS.ErrnoException & { reason?: string };
         const message = err.message || [e.code, e.reason].filter(Boolean).join(": ") || "TLS handshake failed";
-        reject(new TLSError(message));
+        const alertCode = message.includes(`SSL alert number ${AlertDescription.NO_APPLICATION_PROTOCOL}`) ? AlertDescription.NO_APPLICATION_PROTOCOL : undefined;
+        reject(new TLSError(message, alertCode));
       });
     });
   }

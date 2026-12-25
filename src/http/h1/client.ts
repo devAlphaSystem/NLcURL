@@ -1,13 +1,13 @@
-import type { Duplex } from "node:stream";
-import { PassThrough } from "node:stream";
+import type { Duplex, PassThrough } from "node:stream";
 import type { NLcURLRequest } from "../../core/request.js";
 import { NLcURLResponse } from "../../core/response.js";
 import { HTTPError, TimeoutError } from "../../core/errors.js";
-import { encodeRequest, drainRequestBody } from "./encoder.js";
+import { encodeRequest } from "./encoder.js";
 import { HttpResponseParser, type ParsedResponse } from "./parser.js";
-import { decompressBody, createDecompressStream } from "../../utils/encoding.js";
+import { decompressBody } from "../../utils/encoding.js";
 import type { RequestTimings } from "../../core/request.js";
 import { parseLinkHeader } from "../early-hints.js";
+import { createBodyStream, readableBody, responseTimeout, truncateBody } from "../body-stream.js";
 
 /** Options for the HTTP/1.1 client. */
 export interface H1ClientOptions {
@@ -25,8 +25,7 @@ export interface H1ClientOptions {
  * @returns {Promise<NLcURLResponse>} Buffered HTTP response.
  */
 export async function sendH1Request(stream: Duplex, request: NLcURLRequest, options: H1ClientOptions = {}, timings: Partial<RequestTimings> = {}): Promise<NLcURLResponse> {
-  const preparedRequest = await drainRequestBody(request);
-  const encoded = encodeRequest(preparedRequest, options.defaultHeaders ?? []);
+  const encoded = encodeRequest(request, options.defaultHeaders ?? []);
   const sendStart = Date.now();
 
   const onUploadProgress = request.onUploadProgress;
@@ -37,7 +36,7 @@ export async function sendH1Request(stream: Duplex, request: NLcURLRequest, opti
 
   await new Promise<void>((resolve, reject) => {
     stream.write(encoded, (err) => {
-      if (err) reject(new HTTPError(err.message, 0));
+      if (err) reject(new HTTPError((stream.errored ?? err).message, 0));
       else resolve();
     });
   });
@@ -119,19 +118,18 @@ export async function sendH1Request(stream: Duplex, request: NLcURLRequest, opti
  * @returns {Promise<NLcURLResponse>} HTTP response with a readable body stream.
  */
 export async function sendH1StreamingRequest(stream: Duplex, request: NLcURLRequest, options: H1ClientOptions = {}, timings: Partial<RequestTimings> = {}): Promise<NLcURLResponse> {
-  const preparedRequest = await drainRequestBody(request);
-  const encoded = encodeRequest(preparedRequest, options.defaultHeaders ?? []);
+  const encoded = encodeRequest(request, options.defaultHeaders ?? []);
   const sendStart = Date.now();
 
   await new Promise<void>((resolve, reject) => {
     stream.write(encoded, (err) => {
-      if (err) reject(new HTTPError(err.message, 0));
+      if (err) reject(new HTTPError((stream.errored ?? err).message, 0));
       else resolve();
     });
   });
 
   const parser = new HttpResponseParser(request.method ?? "GET");
-  const bodyStream = new PassThrough();
+  const bodyStream = createBodyStream();
 
   parser.onBodyChunk = (chunk: Buffer) => {
     bodyStream.write(chunk);
@@ -146,9 +144,7 @@ export async function sendH1StreamingRequest(stream: Duplex, request: NLcURLRequ
     responseHeaders[k] = v;
   }
 
-  const encoding = headersMeta.headers.get("content-encoding");
-  const decompressor = createDecompressStream(encoding);
-  const outputStream = decompressor ? bodyStream.pipe(decompressor) : bodyStream;
+  const outputStream = readableBody(bodyStream, headersMeta.headers.get("content-encoding"));
 
   return new NLcURLResponse({
     status: headersMeta.statusCode,
@@ -180,8 +176,7 @@ function readResponse(stream: Duplex, parser: HttpResponseParser, request: NLcUR
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
 
-    const timeout = request.timeout;
-    const timeoutMs = typeof timeout === "number" ? timeout : (timeout?.total ?? timeout?.response ?? 0);
+    const { ms: timeoutMs } = responseTimeout(request.timeout);
     if (timeoutMs > 0) {
       timer = setTimeout(() => {
         if (!settled) {
@@ -229,16 +224,21 @@ function readResponse(stream: Duplex, parser: HttpResponseParser, request: NLcUR
       }
     };
 
+    const onClose = () => onError(stream.errored ?? new Error("Connection closed before response complete"));
+
     const cleanup = () => {
       if (timer) clearTimeout(timer);
       stream.removeListener("data", onData);
       stream.removeListener("end", onEnd);
       stream.removeListener("error", onError);
+      stream.removeListener("close", onClose);
     };
 
     stream.on("data", onData);
     stream.once("end", onEnd);
     stream.once("error", onError);
+    stream.once("close", onClose);
+    if (stream.destroyed) onClose();
   });
 }
 
@@ -248,14 +248,14 @@ function readStreamingHeaders(stream: Duplex, parser: HttpResponseParser, reques
     let headersResolved = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
 
-    const timeout = request.timeout;
-    const timeoutMs = typeof timeout === "number" ? timeout : (timeout?.total ?? timeout?.response ?? 0);
+    const { ms: timeoutMs, coversBody } = responseTimeout(request.timeout);
     if (timeoutMs > 0) {
       timer = setTimeout(() => {
         if (!settled) {
           settled = true;
           cleanup();
           bodyStream.destroy(new TimeoutError("Response timed out", "response"));
+          stream.destroy();
           reject(new TimeoutError("Response timed out", "response"));
         }
       }, timeoutMs);
@@ -267,6 +267,7 @@ function readStreamingHeaders(stream: Duplex, parser: HttpResponseParser, reques
 
         if (!headersResolved && parser.headersParsed) {
           headersResolved = true;
+          if (!coversBody) clearTimeout(timer);
           resolve(parser.getHeadersResult());
         }
 
@@ -284,19 +285,15 @@ function readStreamingHeaders(stream: Duplex, parser: HttpResponseParser, reques
     };
 
     const onEnd = () => {
-      if (!settled) {
-        settled = true;
-        parser.connectionClosed();
-        cleanup();
-        if (!headersResolved) {
-          try {
-            resolve(parser.getHeadersResult());
-          } catch {
-            reject(new HTTPError("Connection closed before headers complete", 0));
-          }
-        }
-        bodyStream.end();
+      if (!headersResolved) {
+        onError(new HTTPError("Connection closed before headers complete", 0));
+        return;
       }
+      settled = true;
+      parser.connectionClosed();
+      cleanup();
+      if (parser.isComplete) bodyStream.end();
+      else truncateBody(bodyStream, new HTTPError("Connection closed before response complete", 0));
     };
 
     const onError = (err: Error) => {
@@ -308,15 +305,20 @@ function readStreamingHeaders(stream: Duplex, parser: HttpResponseParser, reques
       }
     };
 
+    const onClose = () => onError(new HTTPError(stream.errored?.message ?? "Connection closed before response complete", 0));
+
     const cleanup = () => {
       if (timer) clearTimeout(timer);
       stream.removeListener("data", onData);
       stream.removeListener("end", onEnd);
       stream.removeListener("error", onError);
+      stream.removeListener("close", onClose);
     };
 
     stream.on("data", onData);
     stream.once("end", onEnd);
     stream.once("error", onError);
+    stream.once("close", onClose);
+    if (stream.destroyed) onClose();
   });
 }

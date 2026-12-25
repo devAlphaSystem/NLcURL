@@ -276,6 +276,18 @@ describe("ClientHello GREASE", () => {
     assert.ok(isGrease(types[0]!), `Expected first ext to be GREASE, got 0x${types[0]!.toString(16)}`);
     assert.ok(isGrease(types[types.length - 1]!), `Expected last ext to be GREASE, got 0x${types[types.length - 1]!.toString(16)}`);
   });
+
+  it("uses different GREASE types for the first and last extension", (t) => {
+    const random = t.mock.method(Math, "random");
+    for (let n = 0; n < 16; n++) {
+      random.mock.mockImplementation(() => n / 16);
+      const types = parseExtensionTypes(buildClientHello(minimalProfile({ grease: true }), "example.com").handshakeMessage);
+      const first = types[0]!;
+      const last = types[types.length - 1]!;
+      assert.ok(isGrease(first) && isGrease(last), `Expected GREASE types, got 0x${first.toString(16)} and 0x${last.toString(16)}`);
+      assert.notEqual(first, last);
+    }
+  });
 });
 
 describe("ClientHello padding (regression)", () => {

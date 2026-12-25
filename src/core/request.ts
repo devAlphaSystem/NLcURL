@@ -56,8 +56,9 @@ export interface TimeoutConfig {
 
 /**
  * Acceptable request body types for outgoing HTTP requests.
+ * `FormData` is the class of this library, and `globalThis.FormData` is the class of Node.js.
  */
-export type RequestBody = string | Buffer | URLSearchParams | Record<string, unknown> | ReadableStream<Uint8Array> | FormData | null;
+export type RequestBody = string | Buffer | ArrayBuffer | ArrayBufferView | URLSearchParams | Record<string, unknown> | ReadableStream<Uint8Array> | FormData | globalThis.FormData | Blob | null;
 
 /**
  * Full request descriptor for a single HTTP request, including URL, method,

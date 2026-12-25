@@ -263,6 +263,31 @@ export function validateTimeout(timeout: unknown): void {
   fail("timeout must be a number or a TimeoutConfig object");
 }
 
+/** Body types that JSON would turn into "{}", with what to use instead. */
+const UNSUPPORTED_BODY_TYPES = new Map([
+  ["Map", "Object.fromEntries(map)"],
+  ["Set", "Array.from(set)"],
+]);
+
+/**
+ * Refuses a request body that cannot be encoded.
+ *
+ * @param {unknown} body - The request body.
+ * @throws {NLcURLError} If the body type is not supported.
+ */
+export function validateBody(body: unknown): void {
+  if (body === undefined || body === null || typeof body === "string") return;
+  if (typeof body !== "object") {
+    fail(`Request body of type ${typeof body} is not supported. Use a string instead.`);
+  }
+  if (typeof (body as { toJSON?: unknown }).toJSON === "function") return;
+  const type = Object.prototype.toString.call(body).slice(8, -1);
+  const replacement = UNSUPPORTED_BODY_TYPES.get(type);
+  if (replacement) {
+    fail(`Request body of type ${type} is not supported. Use ${replacement} instead.`);
+  }
+}
+
 /**
  * Validates all fields of a request descriptor.
  *
@@ -286,6 +311,7 @@ export function validateRequest(input: Record<string, unknown>): void {
     assertNonNegativeInt(input["maxRedirects"], "maxRedirects");
   }
   validateTimeout(input["timeout"]);
+  validateBody(input["body"]);
   if (input["impersonate"] !== undefined && input["impersonate"] !== null) {
     assertNonEmptyString(input["impersonate"], "impersonate");
   }

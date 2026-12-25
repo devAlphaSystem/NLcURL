@@ -197,8 +197,6 @@ function socketRead(socket: net.Socket, length: number, timeout?: number): Promi
     throw new ProxyError(`SOCKS read request ${length} exceeds ${MAX_SOCKS_READ} byte limit`);
   }
   return new Promise((resolve, reject) => {
-    const chunks: Buffer[] = [];
-    let totalBytes = 0;
     let settled = false;
 
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -215,23 +213,17 @@ function socketRead(socket: net.Socket, length: number, timeout?: number): Promi
 
     const cleanup = () => {
       if (timer) clearTimeout(timer);
-      socket.removeListener("data", onData);
+      socket.removeListener("readable", onReadable);
       socket.removeListener("error", onError);
       socket.removeListener("close", onClose);
     };
 
-    const onData = (chunk: Buffer) => {
-      chunks.push(chunk);
-      totalBytes += chunk.length;
-      if (totalBytes >= length) {
+    const onReadable = () => {
+      const reply = socket.read(length) as Buffer | null;
+      if (reply && reply.length === length) {
         settled = true;
         cleanup();
-        const buffer = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, totalBytes);
-        const result = buffer.subarray(0, length);
-        if (totalBytes > length) {
-          socket.unshift(buffer.subarray(length));
-        }
-        resolve(result);
+        resolve(reply);
       }
     };
 
@@ -251,7 +243,7 @@ function socketRead(socket: net.Socket, length: number, timeout?: number): Promi
       }
     };
 
-    socket.on("data", onData);
+    socket.on("readable", onReadable);
     socket.once("error", onError);
     socket.once("close", onClose);
   });

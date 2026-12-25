@@ -1,7 +1,7 @@
 import type { NLcURLRequest, NLcURLSessionConfig, RequestBody } from "./request.js";
 import { NLcURLResponse } from "./response.js";
 import { AbortError, HTTPError, NLcURLError } from "./errors.js";
-import { ProtocolNegotiator, type NegotiatorOptions } from "../http/negotiator.js";
+import { ProtocolNegotiator, REDIRECT_STATUSES, type NegotiatorOptions } from "../http/negotiator.js";
 import { CookieJar } from "../cookies/jar.js";
 import { InterceptorChain, type RequestInterceptor, type ResponseInterceptor } from "../middleware/interceptor.js";
 import { RateLimiter, type RateLimitConfig } from "../middleware/rate-limiter.js";
@@ -16,6 +16,7 @@ import { HSTSStore } from "../hsts/store.js";
 import type { CacheMode } from "../cache/types.js";
 import { buildAuthHeader } from "./auth.js";
 import { compressBody, shouldCompress } from "../utils/compression.js";
+import { drainRequestBody, isBinaryBody, serializeBody } from "../http/h1/encoder.js";
 import { computeReferrer, parseReferrerPolicy, type ReferrerPolicy } from "../http/referrer-policy.js";
 import { verifyIntegrity } from "../utils/integrity.js";
 
@@ -236,18 +237,17 @@ export class NLcURLSession {
     }
 
     let req = this.mergeDefaults(input);
+    const defaultProxy = req.proxy;
 
     req = await this.interceptors.processRequest(req);
 
+    const proxyFromEnv = !(input.proxy ?? this.config.proxy) && req.proxy === defaultProxy;
+
     const compressionEncoding = req.compressBody ?? this.config.compressBody;
-    if (compressionEncoding && req.body) {
-      let bodyBuf: Buffer | null = null;
-      if (Buffer.isBuffer(req.body)) {
-        bodyBuf = req.body;
-      } else if (typeof req.body === "string") {
-        bodyBuf = Buffer.from(req.body, "utf-8");
-      }
-      if (bodyBuf && shouldCompress(bodyBuf.length)) {
+    const alreadyEncoded = Object.keys(req.headers ?? {}).some((name) => name.toLowerCase() === "content-encoding");
+    if (compressionEncoding && (typeof req.body === "string" || isBinaryBody(req.body)) && !alreadyEncoded) {
+      const bodyBuf = serializeBody(req.body);
+      if (shouldCompress(bodyBuf.length)) {
         const compressed = await compressBody(bodyBuf, compressionEncoding);
         const headers = { ...req.headers };
         headers["content-encoding"] = compressionEncoding === "br" ? "br" : compressionEncoding;
@@ -286,12 +286,13 @@ export class NLcURLSession {
 
       if (cacheEval.serveCached) {
         this.logger.debug(`cache hit (fresh) ${req.method} ${req.url}`);
-        const cached = this.cacheStore.responseFromEntry(cacheEval.serveCached, req);
-        return this.interceptors.processResponse(cached);
+        const cached = await this.interceptors.processResponse(this.cacheStore.responseFromEntry(cacheEval.serveCached, req));
+        this.throwIfNotOk(req, cached);
+        return cached;
       }
 
       if (cacheMode === "only-if-cached" && !cacheEval.matchedEntry) {
-        return new NLcURLResponse({
+        const miss = new NLcURLResponse({
           status: 504,
           statusText: "Gateway Timeout",
           headers: {},
@@ -302,12 +303,16 @@ export class NLcURLSession {
           timings: { dns: 0, connect: 0, tls: 0, firstByte: 0, total: 0 },
           request: { url: req.url, method: (req.method ?? "GET") as "GET", headers: req.headers ?? {} },
         });
+        this.throwIfNotOk(req, miss);
+        return miss;
       }
 
       if (cacheEval.conditionalHeaders) {
         req = { ...req, headers: { ...req.headers, ...cacheEval.conditionalHeaders } };
       }
     }
+
+    req = await this.abortable(req.signal, () => drainRequestBody(req));
 
     let response: NLcURLResponse;
     if (this.config.retry && this.config.retry.count && this.config.retry.count > 0) {
@@ -319,11 +324,11 @@ export class NLcURLSession {
           jitter: this.config.retry.jitter ?? 200,
           retryOn: this.config.retry.retryOn,
         },
-        () => this.executeWithRedirects(req, negotiatorOptions),
+        () => this.executeWithRedirects(req, negotiatorOptions, proxyFromEnv, cacheEval?.conditionalHeaders),
         this.logger,
       );
     } else {
-      response = await this.executeWithRedirects(req, negotiatorOptions);
+      response = await this.executeWithRedirects(req, negotiatorOptions, proxyFromEnv, cacheEval?.conditionalHeaders);
     }
 
     const authConfig = req.auth ?? this.config.auth;
@@ -336,7 +341,7 @@ export class NLcURLSession {
       });
       if (authHeader) {
         const retryReq = { ...req, headers: { ...req.headers, authorization: authHeader } };
-        response = await this.executeWithRedirects(retryReq, negotiatorOptions);
+        response = await this.executeWithRedirects(retryReq, negotiatorOptions, proxyFromEnv, cacheEval?.conditionalHeaders);
       }
     }
 
@@ -352,11 +357,11 @@ export class NLcURLSession {
       }
     }
 
-    if (this.cacheStore && response.status === 304 && cacheEval?.matchedEntry) {
+    if (this.cacheStore && response.status === 304 && response.redirectCount === 0 && cacheEval?.matchedEntry) {
       this.logger.debug(`cache revalidation 304 ${req.method} ${req.url}`);
       response = this.cacheStore.mergeNotModified(cacheEval.matchedEntry, response);
-    } else if (this.cacheStore && cacheEval?.shouldStore && cacheMode !== "no-store") {
-      this.cacheStore.store(req, response);
+    } else if (this.cacheStore && cacheEval?.shouldStore && cacheMode !== "no-store" && !response.body) {
+      this.cacheStore.store(response.request, response);
     }
 
     if (this.cookieJar) {
@@ -380,10 +385,7 @@ export class NLcURLSession {
       throw new NLcURLError(`Response body size (${response.rawBody.length}) exceeds maxResponseSize (${maxResponseSize})`, "ERR_BODY_TOO_LARGE");
     }
 
-    const shouldThrow = req.throwOnError ?? this.config.throwOnError;
-    if (shouldThrow && !response.ok) {
-      throw new HTTPError(`Request failed with status ${response.status}`, response.status);
-    }
+    this.throwIfNotOk(req, response);
 
     return response;
   }
@@ -433,14 +435,19 @@ export class NLcURLSession {
     this.negotiator.close();
   }
 
+  private throwIfNotOk(req: NLcURLRequest, response: NLcURLResponse): void {
+    const shouldThrow = req.throwOnError ?? this.config.throwOnError;
+    if (shouldThrow && !response.ok) {
+      throw new HTTPError(`Request failed with status ${response.status}`, response.status);
+    }
+  }
+
   private mergeDefaults(input: NLcURLRequest): NLcURLRequest {
     const cfg = this.config;
 
     let url = input.url;
-    if (cfg.baseURL && !url.startsWith("http://") && !url.startsWith("https://")) {
-      url = resolveURL(cfg.baseURL, url);
-    } else if (input.baseURL && !url.startsWith("http://") && !url.startsWith("https://")) {
-      url = resolveURL(input.baseURL, url);
+    if (!url.startsWith("http://") && !url.startsWith("https://")) {
+      url = resolveURL(input.baseURL || cfg.baseURL, url);
     }
 
     if (input.params) {
@@ -542,42 +549,50 @@ export class NLcURLSession {
     return profile;
   }
 
-  private async executeWithRedirects(req: NLcURLRequest, options: NegotiatorOptions): Promise<NLcURLResponse> {
+  /** Run an operation, but reject with an AbortError as soon as the signal aborts. */
+  private abortable<T>(signal: AbortSignal | undefined, run: () => Promise<T>): Promise<T> {
+    if (!signal) return run();
+    if (signal.aborted) return Promise.reject(new AbortError());
+
+    return new Promise<T>((resolve, reject) => {
+      const onAbort = () => {
+        reject(new AbortError());
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      run().then(
+        (value) => {
+          signal.removeEventListener("abort", onAbort);
+          resolve(value);
+        },
+        (err: unknown) => {
+          signal.removeEventListener("abort", onAbort);
+          reject(err instanceof Error ? err : new NLcURLError(String(err), "ERR_UNKNOWN"));
+        },
+      );
+    });
+  }
+
+  /**
+   * Send the request and follow its redirects.
+   *
+   * @param {NLcURLRequest} req - The request.
+   * @param {NegotiatorOptions} options - Connection options.
+   * @param {boolean} proxyFromEnv - Whether each redirect target gets its proxy from the environment variables.
+   * @param {Record<string, string>} [cacheValidators] - Headers that the cache added for the first URL.
+   * @returns {Promise<NLcURLResponse>} The final response.
+   */
+  private async executeWithRedirects(req: NLcURLRequest, options: NegotiatorOptions, proxyFromEnv: boolean, cacheValidators: Record<string, string> = {}): Promise<NLcURLResponse> {
     let currentReq = req;
     let redirectCount = 0;
     const maxRedirects = req.maxRedirects ?? MAX_REDIRECTS;
     const shouldFollow = req.followRedirects ?? true;
-    const visitedUrls = new Set<string>([req.url]);
 
     while (true) {
-      if (currentReq.signal?.aborted) {
-        throw new AbortError();
-      }
+      const response = await this.abortable(currentReq.signal, () => this.negotiator.send(currentReq, options));
 
-      let response: NLcURLResponse;
-      if (currentReq.signal) {
-        const sig = currentReq.signal;
-        response = await new Promise<NLcURLResponse>((resolve, reject) => {
-          const onAbort = () => {
-            reject(new AbortError());
-          };
-          sig.addEventListener("abort", onAbort, { once: true });
-          this.negotiator.send(currentReq, options).then(
-            (res) => {
-              sig.removeEventListener("abort", onAbort);
-              resolve(res);
-            },
-            (err: unknown) => {
-              sig.removeEventListener("abort", onAbort);
-              reject(err instanceof Error ? err : new NLcURLError(String(err), "ERR_UNKNOWN"));
-            },
-          );
-        });
-      } else {
-        response = await this.negotiator.send(currentReq, options);
-      }
+      this.cacheStore?.invalidateIfUnsafe(currentReq.method ?? "GET", currentReq.url, response.status);
 
-      const isRedirect = [301, 302, 303, 307, 308].includes(response.status);
+      const isRedirect = REDIRECT_STATUSES.has(response.status);
       if (!isRedirect || !shouldFollow) {
         if (redirectCount > 0) {
           return new NLcURLResponse({
@@ -640,11 +655,6 @@ export class NLcURLSession {
         });
       }
 
-      if (visitedUrls.has(redirectUrl)) {
-        throw new NLcURLError(`Redirect loop detected: ${redirectUrl}`, "ERR_REDIRECT_LOOP");
-      }
-      visitedUrls.add(redirectUrl);
-
       if (this.cookieJar) {
         const url = new URL(response.url);
         this.cookieJar.setCookies(response.headers, url, response.rawHeaders);
@@ -665,6 +675,9 @@ export class NLcURLSession {
       if (body === null) {
         delete headers["content-type"];
         delete headers["content-length"];
+      }
+      for (const name of Object.keys(cacheValidators)) {
+        delete headers[name];
       }
 
       if (this.cookieJar) {
@@ -710,6 +723,7 @@ export class NLcURLSession {
         method,
         body,
         headers,
+        proxy: proxyFromEnv ? resolveEnvProxy(redirectUrl) : currentReq.proxy,
       };
     }
   }

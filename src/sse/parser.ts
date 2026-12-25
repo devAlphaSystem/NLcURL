@@ -1,4 +1,5 @@
 import type { Readable } from "node:stream";
+import { StringDecoder } from "node:string_decoder";
 import type { ServerSentEvent } from "../core/request.js";
 
 /**
@@ -29,9 +30,11 @@ export class SSEParser {
    * @param {string} text - Chunk of UTF-8 text from the response body.
    */
   feed(text: string): void {
+    if (text.length === 0) return;
+
     if (!this.bomStripped) {
       this.bomStripped = true;
-      if (text.length > 0 && text.charCodeAt(0) === 0xfeff) {
+      if (text.charCodeAt(0) === 0xfeff) {
         text = text.substring(1);
       }
     }
@@ -60,10 +63,6 @@ export class SSEParser {
       combined = text;
     }
 
-    if (combined.length > SSEParser.MAX_LINE_LENGTH) {
-      throw new Error(`SSE line exceeds maximum length of ${SSEParser.MAX_LINE_LENGTH} bytes`);
-    }
-
     let lastBreak = -1;
     for (let i = searchFrom; i < combined.length; i++) {
       const ch = combined.charCodeAt(i);
@@ -74,9 +73,12 @@ export class SSEParser {
         }
         lineStart = i + 1;
         lastBreak = lineStart;
+        this.checkLineLength(line.length);
+        this.bufferLength = 0;
         this.processLine(line);
       }
     }
+    this.checkLineLength(combined.length - lineStart);
 
     if (lastBreak === -1) {
       this.bufferChunks = combined.length > 0 ? [combined] : [];
@@ -109,6 +111,12 @@ export class SSEParser {
       this.bufferLength = 0;
     }
     this.dispatchEvent();
+  }
+
+  private checkLineLength(length: number): void {
+    if (length > SSEParser.MAX_LINE_LENGTH) {
+      throw new Error(`SSE line exceeds maximum length of ${SSEParser.MAX_LINE_LENGTH} bytes`);
+    }
   }
 
   private processLine(line: string): void {
@@ -192,9 +200,10 @@ export class SSEParser {
  */
 export async function* parseSSEStream(stream: Readable): AsyncGenerator<ServerSentEvent, void, undefined> {
   const parser = new SSEParser();
+  const decoder = new StringDecoder("utf8");
 
   for await (const chunk of stream) {
-    const text = typeof chunk === "string" ? chunk : (chunk as Buffer).toString("utf8");
+    const text = typeof chunk === "string" ? chunk : decoder.write(chunk as Buffer);
     parser.feed(text);
     let event: ServerSentEvent | null;
     while ((event = parser.pull()) !== null) {
@@ -202,6 +211,7 @@ export async function* parseSSEStream(stream: Readable): AsyncGenerator<ServerSe
     }
   }
 
+  parser.feed(decoder.end());
   parser.flush();
   let event: ServerSentEvent | null;
   while ((event = parser.pull()) !== null) {

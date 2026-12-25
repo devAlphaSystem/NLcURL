@@ -1,29 +1,42 @@
+import { isUtf8 } from "node:buffer";
 import { NLcURLResponse } from "../core/response.js";
 import type { ParsedArgs } from "./args.js";
 
 /**
- * Formats a complete CLI output string from a response and parsed arguments.
+ * Formats the complete CLI output from a response and parsed arguments.
+ * The body bytes are kept unchanged. A text body that does not end with a newline gets one.
  *
  * @param {NLcURLResponse} response - The HTTP response.
  * @param {ParsedArgs} args - The parsed CLI arguments.
- * @returns {string} The formatted output string.
+ * @returns {Buffer} The formatted output bytes.
  */
-export function formatOutput(response: NLcURLResponse, args: ParsedArgs): string {
-  const parts: string[] = [];
+export function formatOutput(response: NLcURLResponse, args: ParsedArgs): Buffer {
+  const parts: Buffer[] = [];
 
   if (args.include || args.verbose) {
-    parts.push(formatResponseHeaders(response));
-    parts.push("");
+    parts.push(Buffer.from(formatResponseHeaders(response) + "\n"));
   }
 
   if (args.head) {
-    return parts.join("\n");
+    return Buffer.concat(parts);
   }
 
-  const body = response.text();
+  if (parts.length > 0) {
+    parts.push(Buffer.from("\n"));
+  }
+
+  const body = response.rawBody;
   parts.push(body);
 
-  return parts.join("\n");
+  if (body.length > 0 && body[body.length - 1] !== 0x0a && !isBinary(body)) {
+    parts.push(Buffer.from("\n"));
+  }
+
+  return Buffer.concat(parts);
+}
+
+function isBinary(body: Buffer): boolean {
+  return !isUtf8(body) || /[\x00-\x08\x0b\x0e-\x1a\x1c-\x1f]/.test(body.toString("latin1"));
 }
 
 /**
@@ -78,17 +91,21 @@ export function printHelp(): string {
 USAGE:
     nlcurl [OPTIONS] <URL>
 
+    Short flags can be joined: -kv, -XPOST, -ofile.
+    Put -- before a URL that starts with a dash.
+
 OPTIONS:
     -X, --request <METHOD>       HTTP method (GET, POST, PUT, DELETE, etc.)
     -H, --header <HEADER>        Add a request header (Name: Value)
-    -d, --data <DATA>            Request body (sets method to POST if not specified)
-    --data-raw <DATA>            Request body without special character processing
+    -d, --data <DATA>            Form data, repeated values joined with & (sets method to POST if not specified)
+    --data-raw <DATA>            Same as --data
     -A, --user-agent <AGENT>     Set the User-Agent header
     -o, --output <FILE>          Write response body to file
     -I, --head                   Send HEAD request, show headers only
     -i, --include                Include response headers in output
     -v, --verbose                Verbose output (request and response details)
     -s, --silent                 Suppress progress and error messages
+    -S, --show-error             Show the message of a failed request when -s is set
     --compressed                 Request compressed response
 
 IMPERSONATION:
@@ -107,7 +124,7 @@ CONNECTION:
     --max-redirs <NUM>           Maximum number of redirects (default: 20)
     -m, --max-time <SECONDS>     Maximum request time in seconds
     --http1.1                    Force HTTP/1.1
-    --http2                      Force HTTP/2
+    --http2                      Use HTTP/2 if the server supports it, otherwise HTTP/1.1
 
 COOKIES:
     -b, --cookie <DATA>          Send cookies (name=value pairs)

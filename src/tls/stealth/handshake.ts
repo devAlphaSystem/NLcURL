@@ -470,7 +470,7 @@ export async function performHandshake(socket: net.Socket, profile: BrowserProfi
     hashAlgorithm: negotiatedHash,
     masterSecret: handshakeKeys.masterSecret,
     clientFinishedHash: clientFinishedHash,
-    trailingData: reader.remaining.length > 0 ? Buffer.from(reader.remaining) : undefined,
+    trailingData: reader.release(),
   };
 }
 
@@ -582,7 +582,14 @@ export class HandshakeRecordReader {
     this.socket = socket;
   }
 
-  get remaining(): Buffer {
+  /**
+   * Stop listening to the socket and return the bytes that follow the last record.
+   * The caller must attach its own "data" listener before the next event of the socket.
+   */
+  release(): Buffer {
+    this.socket.removeListener("data", this.onData);
+    this.socket.removeListener("error", this.onError);
+    this.socket.removeListener("close", this.onClose);
     return this.buffer;
   }
 
@@ -591,30 +598,34 @@ export class HandshakeRecordReader {
     if (this.listening) return;
     this.listening = true;
 
-    this.socket.on("data", (chunk: Buffer) => {
-      this.buffer = Buffer.concat([this.buffer, chunk]);
-      this.tryResolve();
-    });
-
-    this.socket.once("error", (err: Error) => {
-      this.closed = true;
-      this.closeError = err;
-      if (this.pending) {
-        const p = this.pending;
-        this.pending = null;
-        p.reject(new TLSError(err.message));
-      }
-    });
-
-    this.socket.once("close", () => {
-      this.closed = true;
-      if (this.pending) {
-        const p = this.pending;
-        this.pending = null;
-        p.reject(new TLSError("Connection closed during handshake"));
-      }
-    });
+    this.socket.on("data", this.onData);
+    this.socket.once("error", this.onError);
+    this.socket.once("close", this.onClose);
   }
+
+  private readonly onData = (chunk: Buffer): void => {
+    this.buffer = Buffer.concat([this.buffer, chunk]);
+    this.tryResolve();
+  };
+
+  private readonly onError = (err: Error): void => {
+    this.closed = true;
+    this.closeError = err;
+    if (this.pending) {
+      const p = this.pending;
+      this.pending = null;
+      p.reject(new TLSError(err.message));
+    }
+  };
+
+  private readonly onClose = (): void => {
+    this.closed = true;
+    if (this.pending) {
+      const p = this.pending;
+      this.pending = null;
+      p.reject(new TLSError("Connection closed during handshake"));
+    }
+  };
 
   private tryResolve(): void {
     if (!this.pending) return;

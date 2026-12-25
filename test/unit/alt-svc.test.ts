@@ -4,6 +4,7 @@
  */
 import { describe, it } from "node:test";
 import { strict as assert } from "node:assert";
+import { spawnSync } from "node:child_process";
 import { AltSvcStore } from "../../src/http/alt-svc.js";
 
 describe("AltSvcStore", () => {
@@ -117,6 +118,24 @@ describe("AltSvcStore", () => {
       assert.notEqual(store2.lookup("https://example.com"), undefined);
       assert.notEqual(store2.lookup("https://other.com"), undefined);
     });
+
+    it("keeps the size when the same JSON is loaded twice", () => {
+      const store = new AltSvcStore();
+      store.parseHeader("https://example.com", 'h2=":443", h3=":443"');
+      const json = store.toJSON();
+      store.loadJSON(json);
+      store.loadJSON(json);
+      assert.equal(store.size, 2);
+    });
+
+    it("loadJSON keeps at most maxEntries entries", () => {
+      const source = new AltSvcStore();
+      for (let i = 0; i < 5; i++) source.parseHeader(`https://${i}.example.com`, 'h2=":443"');
+      const store = new AltSvcStore({ maxEntries: 2 });
+      store.loadJSON(source.toJSON());
+      assert.equal(store.size, 2);
+      assert.equal(Object.values(JSON.parse(store.toJSON())).flat().length, 2);
+    });
   });
 
   describe("eviction", () => {
@@ -126,6 +145,29 @@ describe("AltSvcStore", () => {
       store.parseHeader("https://b.com", 'h2=":443"');
       store.parseHeader("https://c.com", 'h2=":443"');
       assert.ok(store.size <= 2);
+    });
+
+    it("stays within maxEntries when an origin replaces its entries", () => {
+      const store = new AltSvcStore({ maxEntries: 2 });
+      store.parseHeader("https://a.com", 'h2=":443"');
+      store.parseHeader("https://b.com", 'h2=":443"');
+      store.parseHeader("https://a.com", 'h2=":443", h3=":443"');
+      assert.equal(store.size, 2);
+      assert.equal(Object.values(JSON.parse(store.toJSON())).flat().length, 2);
+    });
+
+    it("returns when a header exceeds maxEntries or the counter is wrong", () => {
+      const code = `
+        import { AltSvcStore } from ${JSON.stringify(new URL("../../src/http/alt-svc.ts", import.meta.url).href)};
+        const store = new AltSvcStore({ maxEntries: 2 });
+        store.parseHeader("https://a.com", 'h2=":1", h2=":2", h2=":3", h2=":4", h2=":5"');
+        const wrong = new AltSvcStore({ maxEntries: 2 });
+        wrong.totalEntries = 5;
+        wrong.parseHeader("https://a.com", 'h2=":1"');
+        console.log(store.size, store.lookup("https://a.com").port, wrong.lookup("https://a.com").port);
+      `;
+      const child = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", code], { timeout: 10000, encoding: "utf8" });
+      assert.equal(child.stdout.trim(), "2 1 1", child.stderr);
     });
   });
 });

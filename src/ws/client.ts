@@ -5,9 +5,9 @@ import type { ITLSEngine, TLSConnectOptions } from "../tls/types.js";
 import { NodeTLSEngine } from "../tls/node-engine.js";
 import { StealthTLSEngine } from "../tls/stealth/engine.js";
 import { getProfile } from "../fingerprints/database.js";
-import { NLcURLError, ConnectionError } from "../core/errors.js";
+import { NLcURLError, AbortError, ConnectionError } from "../core/errors.js";
 import { validateWebSocketUrl } from "../core/validation.js";
-import { encodeFrame, FrameParser, Opcode, generateWebSocketKey, computeAcceptKey, type WebSocketFrame } from "./frame.js";
+import { encodeFrame, FrameParser, Opcode, WebSocketProtocolError, generateWebSocketKey, computeAcceptKey, type WebSocketFrame } from "./frame.js";
 import { buildDeflateOffer, parseDeflateResponse, PerMessageDeflate } from "./permessage-deflate.js";
 
 /** Configuration options for a WebSocket connection. */
@@ -79,8 +79,12 @@ export class WebSocketClient extends EventEmitter {
   private fragments: Buffer[] = [];
   private fragmentOpcode: Opcode = Opcode.TEXT;
   private fragmentSize = 0;
+  private fragmentCompressed = false;
   private static readonly MAX_FRAGMENT_SIZE = 64 * 1024 * 1024;
   private deflate: PerMessageDeflate | null = null;
+  /** Frames wait while a message is being decompressed, so that events keep the order of the frames. */
+  private decompressing = false;
+  private readonly connectAbort = new AbortController();
 
   /**
    * Create a new WebSocket connection.
@@ -94,8 +98,13 @@ export class WebSocketClient extends EventEmitter {
     this.url = url;
 
     this.connect(url, options).catch((err) => {
+      this.socket?.destroy();
       this.state = "closed";
-      this.emit("error", err);
+      if (this.connectAbort.signal.aborted) {
+        this.emit("close", 1006, "Closed before the connection was established");
+      } else {
+        this.emit("error", err);
+      }
     });
   }
 
@@ -149,12 +158,18 @@ export class WebSocketClient extends EventEmitter {
   }
 
   /**
-   * Initiate a graceful close handshake.
+   * Initiate a graceful close handshake. While connecting, cancel the connection instead:
+   * "close" fires with code 1006, and "open" and "error" do not fire.
    *
    * @param {number} [code] - Close status code (default `1000`).
    * @param {string} [reason] - Human-readable close reason.
    */
   close(code = 1000, reason = ""): void {
+    if (this.state === "connecting") {
+      this.state = "closing";
+      this.connectAbort.abort();
+      return;
+    }
     if (this.state !== "open") return;
 
     if (code !== 1000 && (code < 3000 || code > 4999)) {
@@ -163,12 +178,31 @@ export class WebSocketClient extends EventEmitter {
 
     this.state = "closing";
 
+    this.sendClose(code, reason);
+  }
+
+  private sendClose(code: number, reason: string): void {
     const reasonBuf = Buffer.from(reason, "utf8");
     const payload = Buffer.allocUnsafe(2 + reasonBuf.length);
     payload.writeUInt16BE(code, 0);
     reasonBuf.copy(payload, 2);
 
     this.socket!.write(encodeFrame(Opcode.CLOSE, payload));
+  }
+
+  /** Close the connection after invalid data from the server, then report it (RFC 6455 section 7.1.7). */
+  private fail(err: WebSocketProtocolError): void {
+    const wasOpen = this.state === "open";
+    if (wasOpen) this.sendClose(err.closeCode, err.message);
+    this.finish();
+    if (wasOpen) setImmediate(() => this.emit("error", err));
+    setImmediate(() => this.emit("close", err.closeCode, err.message));
+  }
+
+  /** Release the connection. No event of the server is reported after this. */
+  private finish(): void {
+    this.state = "closed";
+    this.socket?.destroy();
     this.deflate?.close();
   }
 
@@ -187,6 +221,7 @@ export class WebSocketClient extends EventEmitter {
     const profile: BrowserProfile | undefined = options.impersonate ? (getProfile(options.impersonate) ?? undefined) : undefined;
 
     let transport: Duplex;
+    const { signal } = this.connectAbort;
 
     if (isSecure) {
       const engine: ITLSEngine = options.stealth ? new StealthTLSEngine() : new NodeTLSEngine();
@@ -198,17 +233,28 @@ export class WebSocketClient extends EventEmitter {
         insecure: options.insecure ?? false,
         alpnProtocols: ["http/1.1"],
         timeout: options.timeout,
+        signal,
       };
 
       const tlsSocket = await engine.connect(tlsOpts, profile);
       transport = tlsSocket as unknown as Duplex;
     } else {
       const net = await import("node:net");
+      signal.throwIfAborted();
       transport = await new Promise<Duplex>((resolve, reject) => {
         const sock = net.createConnection({ host, port }, () => {
+          sock.setTimeout(0);
           resolve(sock);
         });
         sock.once("error", reject);
+        signal.addEventListener(
+          "abort",
+          () => {
+            sock.destroy();
+            reject(new AbortError());
+          },
+          { once: true },
+        );
         if (options.timeout) {
           sock.setTimeout(options.timeout, () => {
             sock.destroy();
@@ -220,7 +266,9 @@ export class WebSocketClient extends EventEmitter {
 
     this.socket = transport;
 
+    signal.throwIfAborted();
     await this.performUpgrade(transport, parsed, options);
+    signal.throwIfAborted();
 
     this.state = "open";
     this.emit("open");
@@ -228,18 +276,18 @@ export class WebSocketClient extends EventEmitter {
     transport.on("data", (chunk: Buffer) => {
       this.onData(chunk);
     });
-    transport.on("error", (err: Error) => {
-      this.state = "closed";
-      this.emit("error", err);
-    });
-    transport.on("close", () => {
-      if (this.state !== "closed") {
-        this.state = "closed";
-        this.emit("close", 1006, "Connection lost");
-      }
-    });
+    transport.on("error", () => this.onTransportEnd());
+    transport.on("close", () => this.onTransportEnd());
 
     this.drainBufferedFrames();
+  }
+
+  private onTransportEnd(): void {
+    if (this.state === "closed" || this.decompressing) return;
+    const err = this.socket!.errored;
+    this.finish();
+    if (err) this.emit("error", err);
+    else this.emit("close", 1006, "Connection lost");
   }
 
   private performUpgrade(socket: Duplex, url: URL, options: WebSocketOptions): Promise<void> {
@@ -353,6 +401,8 @@ export class WebSocketClient extends EventEmitter {
         reject(err);
       };
 
+      const onAbort = () => onError(new AbortError());
+
       const cleanup = () => {
         if (upgradeTimer) clearTimeout(upgradeTimer);
         socket.removeListener("data", onData);
@@ -361,6 +411,7 @@ export class WebSocketClient extends EventEmitter {
 
       socket.on("data", onData);
       socket.on("error", onError);
+      this.connectAbort.signal.addEventListener("abort", onAbort, { once: true });
     });
   }
 
@@ -370,10 +421,56 @@ export class WebSocketClient extends EventEmitter {
   }
 
   private drainBufferedFrames(): void {
-    let frame: WebSocketFrame | null;
-    while ((frame = this.parser.pull(this.deflate !== null)) !== null) {
+    while (this.state !== "closed" && !this.decompressing) {
+      let frame: WebSocketFrame | null;
+      try {
+        frame = this.parser.pull(this.deflate !== null);
+      } catch (err) {
+        this.fail(err as WebSocketProtocolError);
+        return;
+      }
+      if (!frame) return;
       this.handleFrame(frame);
     }
+  }
+
+  private handleMessage(payload: Buffer, isBinary: boolean, compressed: boolean): void {
+    if (!compressed || !this.deflate) {
+      this.deliverMessage(payload, isBinary);
+      return;
+    }
+
+    this.decompressing = true;
+    const delivered = this.deflate.decompress(payload).then(
+      (decompressed) => {
+        this.decompressing = false;
+        if (this.state !== "closed") this.deliverMessage(decompressed, isBinary);
+      },
+      (err: Error) => {
+        this.decompressing = false;
+        if (this.state !== "closed") this.fail(new WebSocketProtocolError("WebSocket message has invalid compressed data", 1007, err));
+      },
+    );
+    delivered.catch((err) => this.emit("error", err));
+
+    const next = () => {
+      if (this.socket!.destroyed) setImmediate(() => this.onTransportEnd());
+      this.drainBufferedFrames();
+    };
+    delivered.then(next, next);
+  }
+
+  private deliverMessage(data: Buffer, isBinary: boolean): void {
+    if (isBinary) {
+      this.emit("message", data, true);
+      return;
+    }
+    const text = decodeUtf8Strict(data);
+    if (text === null) {
+      this.fail(new WebSocketProtocolError("WebSocket text message is not valid UTF-8", 1007));
+      return;
+    }
+    this.emit("message", text, false);
   }
 
   private handleFrame(frame: WebSocketFrame): void {
@@ -381,46 +478,19 @@ export class WebSocketClient extends EventEmitter {
       case Opcode.TEXT:
       case Opcode.BINARY:
         if (frame.fin) {
-          const isBinary = frame.opcode === Opcode.BINARY;
-          if (frame.rsv1 && this.deflate) {
-            this.deflate
-              .decompress(frame.payload)
-              .then((decompressed) => {
-                if (isBinary) {
-                  this.emit("message", decompressed, true);
-                } else {
-                  const text = decodeUtf8Strict(decompressed);
-                  if (text === null) {
-                    this.close(1007, "Invalid UTF-8");
-                    return;
-                  }
-                  this.emit("message", text, false);
-                }
-              })
-              .catch((err) => this.emit("error", err));
-          } else {
-            if (isBinary) {
-              this.emit("message", frame.payload, true);
-            } else {
-              const text = decodeUtf8Strict(frame.payload);
-              if (text === null) {
-                this.close(1007, "Invalid UTF-8");
-                return;
-              }
-              this.emit("message", text, false);
-            }
-          }
+          this.handleMessage(frame.payload, frame.opcode === Opcode.BINARY, frame.rsv1);
         } else {
           this.fragmentOpcode = frame.opcode;
           this.fragments = [frame.payload];
           this.fragmentSize = frame.payload.length;
+          this.fragmentCompressed = frame.rsv1;
         }
         break;
 
       case Opcode.CONTINUATION:
         this.fragmentSize += frame.payload.length;
         if (this.fragmentSize > WebSocketClient.MAX_FRAGMENT_SIZE) {
-          this.close(1009, "Message too big");
+          this.fail(new WebSocketProtocolError("WebSocket message too large", 1009));
           return;
         }
         this.fragments.push(frame.payload);
@@ -428,35 +498,7 @@ export class WebSocketClient extends EventEmitter {
           const assembled = Buffer.concat(this.fragments);
           this.fragments = [];
           this.fragmentSize = 0;
-          const isBinary = this.fragmentOpcode === Opcode.BINARY;
-          if (this.deflate) {
-            this.deflate
-              .decompress(assembled)
-              .then((decompressed) => {
-                if (isBinary) {
-                  this.emit("message", decompressed, true);
-                } else {
-                  const text = decodeUtf8Strict(decompressed);
-                  if (text === null) {
-                    this.close(1007, "Invalid UTF-8");
-                    return;
-                  }
-                  this.emit("message", text, false);
-                }
-              })
-              .catch((err) => this.emit("error", err));
-          } else {
-            if (isBinary) {
-              this.emit("message", assembled, true);
-            } else {
-              const text = decodeUtf8Strict(assembled);
-              if (text === null) {
-                this.close(1007, "Invalid UTF-8");
-                return;
-              }
-              this.emit("message", text, false);
-            }
-          }
+          this.handleMessage(assembled, this.fragmentOpcode === Opcode.BINARY, this.fragmentCompressed);
         }
         break;
 
@@ -473,9 +515,7 @@ export class WebSocketClient extends EventEmitter {
           this.socket!.write(encodeFrame(Opcode.CLOSE, frame.payload));
         }
 
-        this.state = "closed";
-        this.socket?.destroy();
-        this.deflate?.close();
+        this.finish();
         this.emit("close", code, reason);
         break;
       }

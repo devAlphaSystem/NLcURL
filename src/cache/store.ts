@@ -1,11 +1,15 @@
+import type { Readable } from "node:stream";
 import type { CacheConfig, CacheDirectives, CacheEntry, CacheLookupResult, CacheMode } from "./types.js";
 import type { NLcURLRequest } from "../core/request.js";
 import { NLcURLResponse } from "../core/response.js";
+import { createBodyStream } from "../http/body-stream.js";
 
 const DEFAULT_MAX_ENTRIES = 1000;
 const DEFAULT_MAX_SIZE = 50 * 1024 * 1024;
 
 const CACHEABLE_METHODS = new Set(["GET", "HEAD"]);
+
+const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS", "QUERY"]);
 
 const CACHEABLE_STATUS = new Set([200, 203, 204, 206, 300, 301, 308, 404, 405, 410, 414, 501]);
 
@@ -139,7 +143,7 @@ export class CacheStore {
   } {
     const mode = modeOverride ?? this.mode;
 
-    if (mode === "no-store") {
+    if (mode === "no-store" || parseCacheControl(req.headers?.["cache-control"] ?? "").noStore) {
       return { shouldStore: false };
     }
 
@@ -200,7 +204,7 @@ export class CacheStore {
       return;
     }
 
-    if (response.status === 206) return;
+    if (response.status === 206 || response.status === 304) return;
 
     const key = CacheStore.cacheKey(method, req.url);
     const varyFields = parseVary(response.headers["vary"] ?? "");
@@ -265,7 +269,7 @@ export class CacheStore {
 
   /**
    * Invalidate cached entries when an unsafe method (POST, PUT, DELETE, PATCH)
-   * receives a successful (2xx) response (RFC 9111 §4.4).
+   * receives a 2xx or 3xx response (RFC 9111 §4.4).
    *
    * @param {string} method - The HTTP method.
    * @param {string} url - The request URL.
@@ -273,7 +277,7 @@ export class CacheStore {
    */
   invalidateIfUnsafe(method: string, url: string, status: number): void {
     const upper = method.toUpperCase();
-    if (CACHEABLE_METHODS.has(upper)) return;
+    if (SAFE_METHODS.has(upper)) return;
     if (status < 200 || status >= 400) return;
 
     for (const m of ["GET", "HEAD"]) {
@@ -291,7 +295,7 @@ export class CacheStore {
 
   /**
    * Merges a 304 Not Modified response with a stale cache entry, producing
-   * a fresh response with updated headers.
+   * a fresh response with updated headers. The body is a stream when the 304 response was streamed.
    *
    * @param {CacheEntry} entry - The stale cache entry.
    * @param {NLcURLResponse} response304 - The 304 response.
@@ -310,11 +314,14 @@ export class CacheStore {
     if (response304.headers["last-modified"]) entry.lastModified = response304.headers["last-modified"];
     entry.directives = parseCacheControl(mergedHeaders["cache-control"] ?? "");
 
+    const streamed = response304.body !== null;
+    response304.body?.destroy();
+
     return new NLcURLResponse({
       status: entry.status,
       statusText: entry.statusText,
       headers: mergedHeaders,
-      rawBody: entry.body,
+      ...cachedBody(entry, streamed),
       httpVersion: entry.httpVersion,
       url: entry.url,
       redirectCount: response304.redirectCount,
@@ -325,6 +332,7 @@ export class CacheStore {
 
   /**
    * Constructs a full NLcURLResponse from a cache entry, including Age header.
+   * The body is a stream when the request asks for one.
    *
    * @param {CacheEntry} entry - The cache entry to serve.
    * @param {NLcURLRequest} req - The request context.
@@ -337,7 +345,7 @@ export class CacheStore {
       status: entry.status,
       statusText: entry.statusText,
       headers,
-      rawBody: entry.body,
+      ...cachedBody(entry, req.stream ?? false),
       httpVersion: entry.httpVersion,
       url: entry.url,
       redirectCount: 0,
@@ -444,6 +452,14 @@ export class CacheStore {
       if (!this.evictOne()) break;
     }
   }
+}
+
+/** Return the body of an entry in the form that a buffered or a streamed response has. */
+function cachedBody(entry: CacheEntry, streamed: boolean): { rawBody: Buffer; body?: Readable } {
+  if (!streamed) return { rawBody: entry.body };
+  const body = createBodyStream();
+  body.end(entry.body);
+  return { rawBody: Buffer.alloc(0), body };
 }
 
 const ccCache = new Map<string, CacheDirectives>();

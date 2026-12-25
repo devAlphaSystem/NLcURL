@@ -1,4 +1,5 @@
 import { BufferWriter } from "../../utils/buffer-writer.js";
+import { ProtocolError } from "../../core/errors.js";
 
 /** HTTP/2 frame type identifiers. */
 export const FrameType = {
@@ -23,6 +24,14 @@ export const Flags = {
   PRIORITY: 0x20,
 } as const;
 
+/** HTTP/2 error codes that this client detects or sends. */
+export const ErrorCode = {
+  PROTOCOL_ERROR: 0x1,
+  FRAME_SIZE_ERROR: 0x6,
+  CANCEL: 0x8,
+  COMPRESSION_ERROR: 0x9,
+} as const;
+
 /** Parsed HTTP/2 frame. */
 export interface H2Frame {
   /** Frame type code. */
@@ -44,6 +53,7 @@ const PROTOCOL_MAX_FRAME_SIZE = 16_777_215;
  * @param {number} offset - Byte offset to start reading.
  * @param {number} [maxFrameSize] - Maximum allowed frame payload size.
  * @returns {{ frame: H2Frame; bytesRead: number } | null} Parsed frame and bytes consumed, or `null` if insufficient data.
+ * @throws {ProtocolError} If the payload is larger than `maxFrameSize`.
  */
 export function readFrame(data: Buffer, offset: number, maxFrameSize: number = PROTOCOL_MAX_FRAME_SIZE): { frame: H2Frame; bytesRead: number } | null {
   if (data.length - offset < 9) return null;
@@ -51,7 +61,7 @@ export function readFrame(data: Buffer, offset: number, maxFrameSize: number = P
   const length = (data[offset]! << 16) | (data[offset + 1]! << 8) | data[offset + 2]!;
 
   if (length > maxFrameSize) {
-    throw new Error(`FRAME_SIZE_ERROR: frame payload length ${length} exceeds limit ${maxFrameSize}`);
+    throw new ProtocolError(`HTTP/2 frame of ${length} bytes exceeds the limit of ${maxFrameSize} bytes`, ErrorCode.FRAME_SIZE_ERROR);
   }
 
   const type = data[offset + 3]!;

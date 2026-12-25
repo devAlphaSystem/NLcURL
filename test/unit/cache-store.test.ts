@@ -182,6 +182,14 @@ describe("CacheStore", () => {
   });
 
   describe("CACHEABLE_STATUS", () => {
+    it("does not store a 304, which has no body of its own", () => {
+      const store = new CacheStore();
+      const req = { url: "https://example.com/", headers: {} };
+      const response = new NLcURLResponse({ status: 304, statusText: "", headers: { "cache-control": "max-age=60" }, rawBody: Buffer.alloc(0), httpVersion: "HTTP/1.1", url: req.url, redirectCount: 0, timings: { dns: 0, connect: 0, tls: 0, firstByte: 0, total: 0 }, request: { url: req.url, method: "GET", headers: {} } });
+      store.store(req, response);
+      assert.equal(store.size, 0);
+    });
+
     it("includes standard cacheable status codes", () => {
       const expected = [200, 203, 204, 300, 301, 308, 404, 405, 410, 414, 501];
       for (const status of expected) {

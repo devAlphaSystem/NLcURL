@@ -4,6 +4,7 @@
  * https://html.spec.whatwg.org/multipage/server-sent-events.html
  */
 import { EventEmitter } from "node:events";
+import { StringDecoder } from "node:string_decoder";
 import type { ServerSentEvent } from "../core/request.js";
 import { SSEParser } from "./parser.js";
 
@@ -83,6 +84,7 @@ export class SSEClient extends EventEmitter {
       accept: "text/event-stream",
       "cache-control": "no-cache",
     };
+    let waitingForData = false;
     if (this.lastEventId) {
       reqHeaders["last-event-id"] = this.lastEventId;
     }
@@ -107,10 +109,13 @@ export class SSEClient extends EventEmitter {
       this.emit("open");
 
       const parser = new SSEParser();
+      const decoder = new StringDecoder("utf8");
 
+      waitingForData = true;
       for await (const chunk of result.body) {
+        waitingForData = false;
         if (this.aborted) return;
-        const text = typeof chunk === "string" ? chunk : (chunk as Buffer).toString("utf8");
+        const text = typeof chunk === "string" ? chunk : decoder.write(chunk);
         parser.feed(text);
 
         let event: ServerSentEvent | null;
@@ -119,8 +124,11 @@ export class SSEClient extends EventEmitter {
           if (event.retry !== undefined) this.retryMs = event.retry;
           this.emit("event", event);
         }
+        waitingForData = true;
       }
+      waitingForData = false;
 
+      parser.feed(decoder.end());
       parser.flush();
       let event: ServerSentEvent | null;
       while ((event = parser.pull()) !== null) {
@@ -133,7 +141,9 @@ export class SSEClient extends EventEmitter {
       }
     } catch (err) {
       if (this.aborted) return;
-      this.emit("error", err instanceof Error ? err : new Error(String(err)));
+      if (!waitingForData || this.listenerCount("error") > 0) {
+        this.emit("error", err instanceof Error ? err : new Error(String(err)));
+      }
       this.scheduleReconnect();
     }
   }

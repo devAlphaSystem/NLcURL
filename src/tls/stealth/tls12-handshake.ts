@@ -516,7 +516,7 @@ export async function performTLS12Handshake(socket: net.Socket, ctx: TLS12Handsh
     serverKey: Buffer.from(serverWriteKey),
     serverIV: Buffer.from(serverWriteIV),
     aead: info.aead,
-    trailingData: reader.remaining.length > 0 ? Buffer.from(reader.remaining) : undefined,
+    trailingData: reader.release(),
     clientSeqStart: 1n,
     serverSeqStart: serverSeq,
   };

@@ -11,7 +11,8 @@ import { ConnectionPool, type PoolOptions } from "./pool.js";
 import { sendH1Request, sendH1StreamingRequest } from "./h1/client.js";
 import type { NLcURLRequest, RequestTimings } from "../core/request.js";
 import { NLcURLResponse } from "../core/response.js";
-import { ProtocolError } from "../core/errors.js";
+import { ProtocolError, TLSError } from "../core/errors.js";
+import { AlertDescription } from "../tls/constants.js";
 import { httpProxyConnect } from "../proxy/http-proxy.js";
 import { socksConnect } from "../proxy/socks.js";
 import { AltSvcStore } from "./alt-svc.js";
@@ -39,6 +40,9 @@ export interface NegotiatorOptions {
   /** Whether to use Alt-Svc for protocol upgrades. */
   altSvc?: boolean;
 }
+
+/** Status codes that the session follows when the response has a Location header. */
+export const REDIRECT_STATUSES: ReadonlySet<number> = new Set([301, 302, 303, 307, 308]);
 
 /** HTTP protocol negotiator managing TLS, connection pooling, and ALPN selection. */
 export class ProtocolNegotiator {
@@ -90,7 +94,7 @@ export class ProtocolNegotiator {
 
     const useAltSvc = options.altSvc !== false;
 
-    let poolEntry = this.pool.get(origin);
+    let poolEntry = this.pool.get(origin, request.httpVersion);
 
     if (!poolEntry) {
       const connectStart = Date.now();
@@ -101,6 +105,10 @@ export class ProtocolNegotiator {
 
       const alpn = socket.connectionInfo.alpnProtocol;
       const protocol = alpn === "h2" ? "h2" : "h1";
+      if (request.httpVersion === "1.1" && protocol === "h2") {
+        socket.destroyTLS();
+        throw new ProtocolError(`HTTP/1.1 was requested, but ${url.host} does not support it`);
+      }
 
       const defaultHeaders = sanitizeProfileHeaders(options.profile?.headers.headers ?? []);
       if (protocol === "h2") {
@@ -113,6 +121,7 @@ export class ProtocolNegotiator {
         };
       } else {
         poolEntry = this.pool.put(origin, socket, protocol, undefined, defaultHeaders);
+        poolEntry.h2NotOffered = request.httpVersion === "1.1" && url.protocol === "https:";
       }
     }
 
@@ -139,7 +148,9 @@ export class ProtocolNegotiator {
       }
 
       const connection = response.headers["connection"];
-      if (connection?.toLowerCase() === "close") {
+      if (response.body && request.followRedirects !== false && REDIRECT_STATUSES.has(response.status) && response.headers["location"]) {
+        poolEntry.socket.destroy();
+      } else if (connection?.toLowerCase() === "close") {
         this.pool.remove(poolEntry);
       } else {
         this.pool.release(poolEntry);
@@ -188,11 +199,12 @@ export class ProtocolNegotiator {
 
   private async connect(url: URL, request: NLcURLRequest, options: NegotiatorOptions): Promise<{ socket: TLSSocket; dnsTimeMs: number }> {
     const isSecure = url.protocol === "https:";
-    const engine: ITLSEngine = (request.stealth ?? options.stealth) ? this.stealthEngine : this.standardEngine;
+    const useStealth = request.stealth ?? options.stealth;
+    const engine: ITLSEngine = useStealth ? this.stealthEngine : this.standardEngine;
 
     const port = url.port ? parseInt(url.port, 10) : isSecure ? 443 : 80;
 
-    const defaultAlpn: string[] = request.httpVersion === "1.1" ? ["http/1.1"] : request.httpVersion === "2" ? ["h2"] : ["h2", "http/1.1"];
+    const alpnProtocols = request.httpVersion === "1.1" ? ["http/1.1"] : (options.profile?.tls.alpnProtocols ?? ["h2", "http/1.1"]);
 
     const tcpTimeout = typeof request.timeout === "number" ? request.timeout : request.timeout?.connect;
     const tlsTimeout = typeof request.timeout === "number" ? request.timeout : (request.timeout?.tls ?? request.timeout?.connect);
@@ -224,8 +236,8 @@ export class ProtocolNegotiator {
       port,
       servername: url.hostname,
       insecure: options.insecure ?? false,
-      alpnProtocols: options.profile?.tls.alpnProtocols ?? defaultAlpn,
-      timeout: tlsTimeout,
+      alpnProtocols,
+      timeout: tlsTimeout ?? (useStealth && typeof request.timeout === "object" ? request.timeout.total : undefined),
       signal: request.signal,
       family: request.dnsFamily,
       cert: options.tls?.cert,
@@ -295,8 +307,15 @@ export class ProtocolNegotiator {
       return { socket: shim, dnsTimeMs };
     }
 
-    const socket = await engine.connect(tlsOptions, options.profile);
-    return { socket, dnsTimeMs };
+    try {
+      const socket = await engine.connect(tlsOptions, options.profile);
+      return { socket, dnsTimeMs };
+    } catch (err) {
+      if (request.httpVersion === "1.1" && err instanceof TLSError && err.alertCode === AlertDescription.NO_APPLICATION_PROTOCOL) {
+        throw new ProtocolError(`HTTP/1.1 was requested, but ${url.host} does not support it`, undefined, err);
+      }
+      throw err;
+    }
   }
 }
 

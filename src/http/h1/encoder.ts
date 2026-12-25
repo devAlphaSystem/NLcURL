@@ -1,6 +1,8 @@
+import { types } from "node:util";
 import type { NLcURLRequest, RequestBody } from "../../core/request.js";
 import { FormData } from "../form-data.js";
-import { validateHeaderName, validateHeaderValue } from "../../core/validation.js";
+import { NLcURLError } from "../../core/errors.js";
+import { validateBody, validateHeaderName, validateHeaderValue } from "../../core/validation.js";
 
 /**
  * Encode an HTTP/1.1 request into a wire-format buffer.
@@ -52,16 +54,9 @@ export function encodeRequest(request: NLcURLRequest, defaultHeaders: Array<[str
         headerMap.set("content-length", String(bodyBuffer.length));
       }
     }
-    if (!headerMap.has("content-type")) {
-      if (request.body instanceof FormData) {
-        headerMap.set("content-type", request.body.contentType);
-      } else if (request.body !== null && request.body !== undefined && typeof request.body === "object" && !Buffer.isBuffer(request.body) && !(request.body instanceof URLSearchParams) && !(request.body instanceof ReadableStream)) {
-        headerMap.set("content-type", "application/json");
-      } else if (request.body instanceof URLSearchParams) {
-        headerMap.set("content-type", "application/x-www-form-urlencoded");
-      } else if (typeof request.body === "string") {
-        headerMap.set("content-type", "text/plain; charset=utf-8");
-      }
+    const contentType = defaultContentType(request.body);
+    if (contentType && !headerMap.has("content-type")) {
+      headerMap.set("content-type", contentType);
     }
   }
 
@@ -88,9 +83,50 @@ export function encodeRequest(request: NLcURLRequest, defaultHeaders: Array<[str
   return head;
 }
 
-function serializeBody(body: RequestBody): Buffer {
+/** Whether the body is raw bytes: a Buffer, another view of an ArrayBuffer, or the ArrayBuffer itself. */
+export function isBinaryBody(body: unknown): body is ArrayBuffer | ArrayBufferView {
+  return ArrayBuffer.isView(body) || types.isAnyArrayBuffer(body);
+}
+
+/** The type tag also recognizes objects from another realm. On Node.js 18, reading the global FormData class prints a warning. */
+function typeTag(body: unknown): string {
+  return Object.prototype.toString.call(body).slice(8, -1);
+}
+
+function isNativeForm(body: unknown): body is globalThis.FormData {
+  return typeTag(body) === "FormData";
+}
+
+function isBlob(body: unknown): body is Blob {
+  return ["Blob", "File"].includes(typeTag(body));
+}
+
+/**
+ * Return the content type of a body for a request that does not set one.
+ *
+ * @param {RequestBody} body - Request body.
+ * @returns {string | undefined} Content type, or `undefined` for raw bytes and for no body.
+ */
+export function defaultContentType(body: RequestBody): string | undefined {
+  if (typeof body === "string") return "text/plain; charset=utf-8";
+  if (body instanceof URLSearchParams) return "application/x-www-form-urlencoded";
+  if (body instanceof FormData) return body.contentType;
+  if (!body || isBinaryBody(body) || body instanceof ReadableStream) return undefined;
+  return "application/json";
+}
+
+/**
+ * Encode a request body into the bytes to send. HTTP/1.1 and HTTP/2 share it.
+ *
+ * @param {RequestBody} body - Request body.
+ * @returns {Buffer} Encoded body.
+ * @throws {NLcURLError} If the body type is not supported.
+ */
+export function serializeBody(body: RequestBody): Buffer {
   if (body === null || body === undefined) return Buffer.alloc(0);
   if (Buffer.isBuffer(body)) return body;
+  if (ArrayBuffer.isView(body)) return Buffer.from(body.buffer, body.byteOffset, body.byteLength);
+  if (types.isAnyArrayBuffer(body)) return Buffer.from(body);
   if (typeof body === "string") return Buffer.from(body, "utf-8");
   if (body instanceof URLSearchParams) {
     return Buffer.from(body.toString(), "utf-8");
@@ -98,13 +134,11 @@ function serializeBody(body: RequestBody): Buffer {
   if (body instanceof FormData) {
     return body.encode();
   }
-  if (body instanceof ReadableStream) {
-    throw new Error("ReadableStream body must be pre-drained before encoding. Use drainRequestBody() first.");
+  if (body instanceof ReadableStream || isNativeForm(body) || isBlob(body)) {
+    throw new Error(`${typeTag(body)} body must be pre-drained before encoding. Use drainRequestBody() first.`);
   }
-  if (typeof body === "object") {
-    return Buffer.from(JSON.stringify(body), "utf-8");
-  }
-  return Buffer.alloc(0);
+  validateBody(body);
+  return Buffer.from(JSON.stringify(body), "utf-8");
 }
 
 /**
@@ -113,7 +147,7 @@ function serializeBody(body: RequestBody): Buffer {
  * @param {ReadableStream<Uint8Array>} stream - Web ReadableStream.
  * @returns {Promise<Buffer>} Concatenated buffer of all chunks.
  */
-export async function drainReadableStream(stream: ReadableStream<Uint8Array>): Promise<Buffer> {
+async function drainReadableStream(stream: ReadableStream<Uint8Array>): Promise<Buffer> {
   const reader = stream.getReader();
   const chunks: Uint8Array[] = [];
   try {
@@ -129,15 +163,41 @@ export async function drainReadableStream(stream: ReadableStream<Uint8Array>): P
 }
 
 /**
- * Drain a request's streaming body into a buffered request.
+ * Read a native form or a Blob.
  *
- * @param {NLcURLRequest} request - Request with a possible streaming body.
- * @returns {Promise<NLcURLRequest>} Request with the body fully buffered.
+ * @param {globalThis.FormData | Blob} body - Request body.
+ * @returns {Promise<{ bytes: ArrayBuffer; contentType: string }>} Encoded body and its content type. The type of a Blob can be empty.
+ * @throws {NLcURLError} If the body is not an object that Node.js can read.
+ */
+async function readNativeBody(body: globalThis.FormData | Blob): Promise<{ bytes: ArrayBuffer; contentType: string }> {
+  if (isNativeForm(body)) {
+    const response = new Response(body);
+    const contentType = response.headers.get("content-type");
+    if (contentType?.startsWith("multipart/form-data")) return { bytes: await response.arrayBuffer(), contentType };
+  } else if (typeof body.arrayBuffer === "function") {
+    return { bytes: await body.arrayBuffer(), contentType: body.type };
+  }
+  throw new NLcURLError(`Request body is a ${typeTag(body)} object that Node.js cannot read. Use the ${typeTag(body)} class of Node.js instead.`, "ERR_VALIDATION");
+}
+
+/**
+ * Drain a stream, a native form or a Blob into a buffered request.
+ *
+ * @param {NLcURLRequest} request - Request with a body of any type.
+ * @returns {Promise<NLcURLRequest>} Request with the body fully buffered, and with the content type of a form or a Blob.
  */
 export async function drainRequestBody(request: NLcURLRequest): Promise<NLcURLRequest> {
   if (request.body instanceof ReadableStream) {
     const buffered = await drainReadableStream(request.body);
     return { ...request, body: buffered };
+  }
+  if (isNativeForm(request.body) || isBlob(request.body)) {
+    const { bytes, contentType } = await readNativeBody(request.body);
+    const headers = { ...request.headers };
+    if (contentType && !Object.keys(headers).some((name) => name.toLowerCase() === "content-type")) {
+      headers["content-type"] = contentType;
+    }
+    return { ...request, body: Buffer.from(bytes), headers };
   }
   return request;
 }

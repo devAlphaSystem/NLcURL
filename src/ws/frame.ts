@@ -1,4 +1,5 @@
 import * as crypto from "node:crypto";
+import { NLcURLError } from "../core/errors.js";
 
 /** WebSocket frame opcodes as defined in RFC 6455 §11.8. */
 export const enum Opcode {
@@ -8,6 +9,25 @@ export const enum Opcode {
   CLOSE = 0x8,
   PING = 0x9,
   PONG = 0xa,
+}
+
+/** A message or frame from the server that ends the connection. */
+export class WebSocketProtocolError extends NLcURLError {
+  /** Close code for the connection (RFC 6455 section 7.4.1). */
+  public readonly closeCode: number;
+
+  /**
+   * Create a new WebSocketProtocolError.
+   *
+   * @param {string} message - What is wrong. It is also the close reason, which can have up to 123 bytes.
+   * @param {number} [closeCode] - Close code (default `1002`, protocol error).
+   * @param {Error} [cause] - Underlying cause, if any.
+   */
+  constructor(message: string, closeCode = 1002, cause?: Error) {
+    super(message, "ERR_WS_PROTOCOL", cause);
+    this.name = "WebSocketProtocolError";
+    this.closeCode = closeCode;
+  }
 }
 
 /** Decoded WebSocket frame header and payload. */
@@ -157,6 +177,7 @@ export class FrameParser {
    *
    * @param {boolean} allowRsv1 - Permit the RSV1 bit for per-message deflate.
    * @returns {WebSocketFrame | null} Decoded frame, or `null` if insufficient data.
+   * @throws {WebSocketProtocolError} If the frame is invalid or too large.
    */
   pull(allowRsv1 = false): WebSocketFrame | null {
     if (this.totalLength < 2) return null;
@@ -174,15 +195,15 @@ export class FrameParser {
 
     const forbiddenRsv = allowRsv1 ? rsv & 0x30 : rsv;
     if (forbiddenRsv !== 0) {
-      throw new Error("WebSocket frame has non-zero RSV bits without negotiated extensions");
+      throw new WebSocketProtocolError("WebSocket frame has non-zero RSV bits without negotiated extensions");
     }
 
     if (!(opcode <= 0x2 || (opcode >= 0x8 && opcode <= 0xa))) {
-      throw new Error(`WebSocket frame has unknown opcode 0x${opcode.toString(16)}`);
+      throw new WebSocketProtocolError(`WebSocket frame has unknown opcode 0x${opcode.toString(16)}`);
     }
 
     if (masked) {
-      throw new Error("WebSocket frame from server is masked (RFC 6455 §5.1 violation)");
+      throw new WebSocketProtocolError("WebSocket frame from server is masked (RFC 6455 §5.1 violation)");
     }
 
     const isControl = opcode >= 0x8;
@@ -191,16 +212,16 @@ export class FrameParser {
     let offset = 2;
 
     if (payloadLen === 126) {
-      if (isControl) throw new Error("WebSocket control frame payload exceeds 125 bytes");
+      if (isControl) throw new WebSocketProtocolError("WebSocket control frame payload exceeds 125 bytes");
       if (buf.length < 4) return null;
       payloadLen = buf.readUInt16BE(2);
       offset = 4;
     } else if (payloadLen === 127) {
-      if (isControl) throw new Error("WebSocket control frame payload exceeds 125 bytes");
+      if (isControl) throw new WebSocketProtocolError("WebSocket control frame payload exceeds 125 bytes");
       if (buf.length < 10) return null;
       const len64 = buf.readBigUInt64BE(2);
       if (len64 > 128n * 1024n * 1024n) {
-        throw new Error("WebSocket frame too large");
+        throw new WebSocketProtocolError("WebSocket frame too large", 1009);
       }
       payloadLen = Number(len64);
       offset = 10;

@@ -58,17 +58,7 @@ export class AltSvcStore {
     const parsed = parseAltSvcHeader(trimmed, origin, now);
     if (parsed.length === 0) return;
 
-    const existing = this.entries.get(origin);
-    if (existing) {
-      this.totalEntries -= existing.length;
-    }
-
-    while (this.totalEntries + parsed.length > this.maxEntries) {
-      this.evictOldest();
-    }
-
-    this.entries.set(origin, parsed);
-    this.totalEntries += parsed.length;
+    this.replaceEntries(origin, parsed);
   }
 
   /**
@@ -161,20 +151,33 @@ export class AltSvcStore {
       if (!Array.isArray(entries)) continue;
       const valid = entries.filter((e) => typeof e.alpn === "string" && typeof e.storedAt === "number" && now - e.storedAt < (e.maxAge ?? 86400) * 1000);
       if (valid.length > 0) {
-        this.entries.set(origin, valid);
-        this.totalEntries += valid.length;
+        this.replaceEntries(origin, valid);
       }
     }
   }
 
-  private evictOldest(): void {
+  /** Replace the entries of an origin, evicting the oldest entries of other origins to stay within `maxEntries`. */
+  private replaceEntries(origin: string, entries: AltSvcEntry[]): void {
+    this.clear(origin);
+    const kept = entries.slice(0, this.maxEntries);
+    if (kept.length === 0) return;
+
+    while (this.totalEntries + kept.length > this.maxEntries) {
+      if (!this.evictOldest()) break;
+    }
+
+    this.entries.set(origin, kept);
+    this.totalEntries += kept.length;
+  }
+
+  private evictOldest(): boolean {
     let oldestOrigin: string | undefined;
     let oldestIdx = -1;
     let oldestTime = Infinity;
 
     for (const [origin, entries] of this.entries) {
       for (let i = 0; i < entries.length; i++) {
-        if (entries[i]!.storedAt < oldestTime) {
+        if (oldestOrigin === undefined || entries[i]!.storedAt < oldestTime) {
           oldestTime = entries[i]!.storedAt;
           oldestOrigin = origin;
           oldestIdx = i;
@@ -187,7 +190,9 @@ export class AltSvcStore {
       entries.splice(oldestIdx, 1);
       this.totalEntries--;
       if (entries.length === 0) this.entries.delete(oldestOrigin);
+      return true;
     }
+    return false;
   }
 }
 

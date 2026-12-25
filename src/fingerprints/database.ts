@@ -16,25 +16,30 @@ for (const source of [chromeProfiles, firefoxProfiles, safariProfiles, edgeProfi
 /**
  * Retrieve a browser profile by name.
  *
- * @param {string} name - Profile name (case-insensitive, dashes and spaces ignored).
+ * @param {string} name - Profile name (case-insensitive, dashes, underscores and spaces ignored).
  * @returns {BrowserProfile|undefined} Matching browser profile, or `undefined` if not found.
  */
 export function getProfile(name: string): BrowserProfile | undefined {
-  const lower = name.toLowerCase().replace(/[-\s]/g, "");
+  const lower = name.toLowerCase().replace(/[-_\s]/g, "");
 
   const direct = allProfiles.get(lower);
   if (direct) return direct;
 
   switch (lower) {
     case "chrome":
+    case "chromelatest":
       return chromeLatest;
     case "firefox":
+    case "firefoxlatest":
       return firefoxLatest;
     case "safari":
+    case "safarilatest":
       return safariLatest;
     case "edge":
+    case "edgelatest":
       return edgeLatest;
     case "tor":
+    case "torlatest":
       return torLatest;
     default:
       return undefined;

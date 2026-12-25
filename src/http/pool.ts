@@ -2,6 +2,7 @@ import type { Duplex } from "node:stream";
 import type { TLSSocket } from "../tls/types.js";
 import { H2Client } from "./h2/client.js";
 import type { H2Profile } from "../fingerprints/types.js";
+import type { NLcURLRequest } from "../core/request.js";
 
 /** A pooled connection entry. */
 export interface PoolEntry {
@@ -11,6 +12,8 @@ export interface PoolEntry {
   socket: TLSSocket;
   /** Negotiated HTTP protocol version. */
   protocol: "h1" | "h2";
+  /** Whether the client did not offer HTTP/2 on this connection, so the server may support it. */
+  h2NotOffered?: boolean;
   /** HTTP/2 multiplexing client, if this is an h2 connection. */
   h2Client?: H2Client;
   /** Timestamp when the connection was created. */
@@ -66,15 +69,18 @@ export class ConnectionPool {
    * Get an available connection for the given origin.
    *
    * @param {string} origin - Origin to look up.
+   * @param {"1.1"|"2"} [httpVersion] - Requested HTTP version. "1.1" never gets an HTTP/2 connection. "2" gets an HTTP/1.1 connection only if the server did not choose HTTP/2 for it.
    * @returns {PoolEntry|undefined} A pool entry, or `undefined` if none is available.
    */
-  get(origin: string): PoolEntry | undefined {
+  get(origin: string, httpVersion?: NLcURLRequest["httpVersion"]): PoolEntry | undefined {
     const entries = this.connections.get(origin);
     if (!entries) return undefined;
 
     const now = Date.now();
 
     for (const entry of entries) {
+      if (httpVersion === "1.1" ? entry.protocol === "h2" : httpVersion === "2" && entry.h2NotOffered) continue;
+
       if (entry.protocol === "h2" && !this.isExpired(entry, now)) {
         if (entry.h2Client?.isClosed) {
           continue;
@@ -83,7 +89,7 @@ export class ConnectionPool {
         return entry;
       }
 
-      if (entry.protocol === "h1" && !entry.busy && !this.isExpired(entry, now)) {
+      if (entry.protocol === "h1" && !entry.busy && !entry.socket.destroyed && !this.isExpired(entry, now)) {
         entry.busy = true;
         entry.lastUsed = now;
         return entry;
@@ -119,6 +125,7 @@ export class ConnectionPool {
 
     if (protocol === "h2") {
       entry.h2Client = new H2Client(socket as unknown as Duplex, h2Profile, defaultHeaders);
+      entry.h2Client.onStreamEnd = () => this.release(entry);
     }
 
     let entries = this.connections.get(origin);
@@ -128,15 +135,16 @@ export class ConnectionPool {
     }
 
     while (entries.length >= this.options.maxConnectionsPerOrigin) {
-      const evicted = entries.shift();
-      if (evicted) {
-        evicted.socket.destroyTLS();
-        this.totalConnections--;
-      }
+      const idle = entries.findIndex((candidate) => !this.isBusy(candidate));
+      if (idle < 0) break;
+      const [evicted] = entries.splice(idle, 1);
+      evicted!.socket.destroyTLS();
+      this.totalConnections--;
     }
 
     entries.push(entry);
     this.totalConnections++;
+    socket.once("close", () => this.remove(entry));
 
     return entry;
   }
@@ -193,9 +201,13 @@ export class ConnectionPool {
     return this.totalConnections;
   }
 
+  private isBusy(entry: PoolEntry): boolean {
+    return entry.busy || (entry.h2Client?.hasOpenStreams ?? false);
+  }
+
   private isExpired(entry: PoolEntry, now: number): boolean {
     if (now - entry.createdAt > this.options.maxAge) return true;
-    if (now - entry.lastUsed > this.options.idleTimeout) return true;
+    if (!this.isBusy(entry) && now - entry.lastUsed > this.options.idleTimeout) return true;
     return false;
   }
 
@@ -205,7 +217,7 @@ export class ConnectionPool {
     for (const [origin, entries] of this.connections) {
       for (let i = entries.length - 1; i >= 0; i--) {
         const entry = entries[i]!;
-        if (this.isExpired(entry, now) && !entry.busy) {
+        if (this.isExpired(entry, now) && !this.isBusy(entry)) {
           entries.splice(i, 1);
           this.totalConnections--;
           if (entry.h2Client) entry.h2Client.destroy();
@@ -226,7 +238,7 @@ export class ConnectionPool {
 
     for (const [origin, entries] of this.connections) {
       for (const entry of entries) {
-        if (!entry.busy) {
+        if (!this.isBusy(entry)) {
           if (!oldest || entry.lastUsed < oldest.entry.lastUsed) {
             oldest = { entry, origin };
           }

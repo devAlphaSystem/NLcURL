@@ -9,6 +9,12 @@ function randomGrease(): number {
   return GREASE_VALUES[Math.floor(Math.random() * GREASE_VALUES.length)]!;
 }
 
+/** Draw the last GREASE extension type. As in BoringSSL, it must differ from the first one. */
+function randomLastGrease(first: number): number {
+  const value = randomGrease();
+  return value === first ? value ^ 0x1010 : value;
+}
+
 /** Key exchange entry containing the group identifier and key material. */
 export interface KeyShareEntry {
   /** Named group identifier. */
@@ -139,7 +145,7 @@ export function buildClientHello(profile: BrowserProfile, hostname: string): Cli
   }
 
   if (tlsProfile.grease) {
-    const lastGrease = randomGrease();
+    const lastGrease = randomLastGrease(greaseExt);
     extWriter.writeUInt16(lastGrease);
     extWriter.writeUInt16(1);
     extWriter.writeUInt8(0);
@@ -260,8 +266,8 @@ export function buildClientHelloWithECH(profile: BrowserProfile, hostname: strin
   const greaseExt = tlsProfile.grease ? randomGrease() : 0;
   const greaseGroup = tlsProfile.grease ? randomGrease() : 0;
   const greaseVersion = tlsProfile.grease ? randomGrease() : 0;
-  const lastGreaseInner = tlsProfile.grease ? randomGrease() : 0;
-  const lastGreaseOuter = tlsProfile.grease ? randomGrease() : 0;
+  const lastGreaseInner = tlsProfile.grease ? randomLastGrease(greaseExt) : 0;
+  const lastGreaseOuter = tlsProfile.grease ? randomLastGrease(greaseExt) : 0;
 
   const greaseVals = { greaseGroup, greaseVersion };
 

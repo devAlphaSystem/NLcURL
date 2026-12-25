@@ -6,12 +6,16 @@ import type { BrowserProfile } from "../../fingerprints/types.js";
 import { TLSError } from "../../core/errors.js";
 import { performHandshake, type HandshakeResult } from "./handshake.js";
 import { wrapEncryptedRecord, unwrapEncryptedRecord, readRecord, writeRecord, type AEADAlgorithm, type TLSRecord } from "./record-layer.js";
-import { RecordType, ProtocolVersion, HandshakeType } from "../constants.js";
+import { RecordType, ProtocolVersion, HandshakeType, ExtensionType } from "../constants.js";
 import { DEFAULT_PROFILE } from "../../fingerprints/database.js";
+import { alpnData } from "../../fingerprints/extensions.js";
 import { parseECHConfigList, extractFirstECHConfigRaw, type ECHEncryptionParams } from "../ech.js";
 import { hkdfExpandLabel, hashLength, keyIVLengths, deriveResumptionMasterSecret, derivePSK, type HashAlgorithm } from "./key-schedule.js";
 
 const AEAD_TAG_SIZE = 16;
+
+/** Most bytes of plaintext that one TLS record can carry (RFC 8446 section 5.1). */
+const MAX_RECORD_PLAINTEXT = 16384;
 
 class StealthTLSStream extends Duplex {
   private readonly rawSocket: net.Socket;
@@ -42,7 +46,7 @@ class StealthTLSStream extends Duplex {
   }
 
   constructor(rawSocket: net.Socket, handshake: HandshakeResult) {
-    super();
+    super({ allowHalfOpen: false });
     this.rawSocket = rawSocket;
     this.aead = handshake.aead;
     this.clientKey = handshake.clientKey;
@@ -67,6 +71,8 @@ class StealthTLSStream extends Duplex {
       cipher: handshake.cipher,
     };
 
+    this.on("error", () => {});
+
     rawSocket.on("data", (chunk: Buffer) => {
       this.handleRawData(chunk);
     });
@@ -80,13 +86,14 @@ class StealthTLSStream extends Duplex {
 
   override _write(chunk: Buffer, _encoding: BufferEncoding, callback: (error?: Error | null) => void): void {
     try {
-      let encrypted: Buffer;
-      if (this.isTLS12) {
-        encrypted = this.tls12EncryptRecord(RecordType.APPLICATION_DATA, chunk);
-      } else {
-        encrypted = wrapEncryptedRecord(this.aead, this.clientKey, this.clientIV, this.clientSeq++, RecordType.APPLICATION_DATA, chunk);
-      }
-      this.rawSocket.write(encrypted, callback);
+      const records: Buffer[] = [];
+      let offset = 0;
+      do {
+        const plaintext = chunk.subarray(offset, offset + MAX_RECORD_PLAINTEXT);
+        records.push(this.isTLS12 ? this.tls12EncryptRecord(RecordType.APPLICATION_DATA, plaintext) : wrapEncryptedRecord(this.aead, this.clientKey, this.clientIV, this.clientSeq++, RecordType.APPLICATION_DATA, plaintext));
+        offset += MAX_RECORD_PLAINTEXT;
+      } while (offset < chunk.length);
+      this.rawSocket.write(Buffer.concat(records), callback);
     } catch (err) {
       callback(err instanceof Error ? err : new Error(String(err)));
     }
@@ -200,20 +207,24 @@ class StealthTLSStream extends Duplex {
   }
 
   private processRecordTLS12(record: TLSRecord): void {
-    if (record.type === RecordType.APPLICATION_DATA) {
-      try {
-        const plaintext = this.tls12DecryptRecord(record);
+    if (record.type !== RecordType.APPLICATION_DATA && record.type !== RecordType.ALERT) return;
+
+    try {
+      const plaintext = this.tls12DecryptRecord(record);
+
+      if (record.type === RecordType.APPLICATION_DATA) {
         this.push(plaintext);
-      } catch (err) {
-        this.destroy(err instanceof Error ? err : new Error(String(err)));
-      }
-    } else if (record.type === RecordType.ALERT) {
-      const desc = record.fragment.length >= 2 ? record.fragment[1] : 0;
-      if (desc === 0) {
-        this.push(null);
       } else {
-        this.destroy(new TLSError(`TLS alert: desc=${desc}`, desc));
+        const level = plaintext[0];
+        const desc = plaintext[1];
+        if (desc === 0) {
+          this.push(null);
+        } else {
+          this.destroy(new TLSError(`TLS alert: level=${level} desc=${desc}`, desc));
+        }
       }
+    } catch (err) {
+      this.destroy(err instanceof Error ? err : new Error(String(err)));
     }
   }
 
@@ -331,7 +342,7 @@ export class StealthTLSEngine implements ITLSEngine {
    * @returns {Promise<TLSSocket>} Connected TLS socket with fingerprint-accurate handshake.
    */
   async connect(options: TLSConnectOptions, profile?: BrowserProfile): Promise<TLSSocket> {
-    const effectiveProfile = profile ?? DEFAULT_PROFILE;
+    const effectiveProfile = withAlpn(profile ?? DEFAULT_PROFILE, options.alpnProtocols);
     const hostname = options.servername ?? options.host;
 
     const rawSocket = options.socket ? options.socket : await tcpConnect(options.host, options.port, options.timeout, options.signal);
@@ -348,12 +359,13 @@ export class StealthTLSEngine implements ITLSEngine {
         }
       }
 
-      const handshake = await performHandshake(rawSocket, effectiveProfile, hostname, options.insecure ?? false, options.pinnedPublicKey, echParams);
+      const handshake = await limitHandshake(performHandshake(rawSocket, effectiveProfile, hostname, options.insecure ?? false, options.pinnedPublicKey, echParams), options.timeout ?? 30_000, options.signal);
 
       const stream = new StealthTLSStream(rawSocket, handshake);
 
       if (handshake.trailingData && handshake.trailingData.length > 0) {
         stream.injectTrailingData(handshake.trailingData);
+        if (stream.errored) throw stream.errored;
       }
 
       const origin = `${hostname}:${options.port}`;
@@ -367,6 +379,28 @@ export class StealthTLSEngine implements ITLSEngine {
       throw err;
     }
   }
+}
+
+/** Settle like the handshake, but reject when the time limit passes or the signal aborts. The caller destroys the socket. */
+function limitHandshake(handshake: Promise<HandshakeResult>, timeoutMs: number, signal: AbortSignal | undefined): Promise<HandshakeResult> {
+  return new Promise((resolve, reject) => {
+    const timer = timeoutMs > 0 ? setTimeout(() => reject(new TLSError("TLS handshake timed out")), timeoutMs) : undefined;
+    const onAbort = () => reject(new TLSError("TLS connection aborted"));
+    if (signal?.aborted) onAbort();
+    signal?.addEventListener("abort", onAbort, { once: true });
+    void handshake.then(resolve, reject).finally(() => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    });
+  });
+}
+
+/** Return the profile with another ALPN list. The same list returns the profile itself, so its fingerprint does not change. */
+function withAlpn(profile: BrowserProfile, protocols: string[] | undefined): BrowserProfile {
+  if (!protocols || protocols.join() === profile.tls.alpnProtocols.join()) return profile;
+
+  const extensions = profile.tls.extensions.filter(({ type }) => protocols.includes("h2") || (type !== ExtensionType.APPLICATION_SETTINGS && type !== ExtensionType.APPLICATION_SETTINGS_OLD)).map((extension) => (extension.type === ExtensionType.APPLICATION_LAYER_PROTOCOL_NEGOTIATION ? { ...extension, data: () => alpnData(protocols) } : extension));
+  return { ...profile, tls: { ...profile.tls, alpnProtocols: protocols, extensions } };
 }
 
 function tcpConnect(host: string, port: number, timeout?: number, signal?: AbortSignal): Promise<net.Socket> {

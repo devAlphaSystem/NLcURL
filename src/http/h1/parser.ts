@@ -19,6 +19,7 @@ enum ParserState {
   Headers,
   Body,
   ChunkedBody,
+  Trailers,
   Complete,
 }
 
@@ -30,6 +31,7 @@ export class HttpResponseParser {
   private state = ParserState.StatusLine;
   private bufferChunks: Buffer[] = [];
   private bufferLength = 0;
+  private headerBytes = 0;
   private httpVersion = "";
   private statusCode = 0;
   private statusMessage = "";
@@ -102,6 +104,9 @@ export class HttpResponseParser {
         case ParserState.ChunkedBody:
           if (!this.parseChunkedBody()) return false;
           break;
+        case ParserState.Trailers:
+          if (!this.parseTrailers()) return false;
+          break;
       }
     }
 
@@ -122,7 +127,12 @@ export class HttpResponseParser {
 
   /** Whether response headers have been fully parsed. */
   get headersParsed(): boolean {
-    return this.state === ParserState.Body || this.state === ParserState.ChunkedBody || this.state === ParserState.Complete;
+    return this.state === ParserState.Body || this.state === ParserState.ChunkedBody || this.state === ParserState.Trailers || this.state === ParserState.Complete;
+  }
+
+  /** Whether the whole response has been parsed. */
+  get isComplete(): boolean {
+    return this.state === ParserState.Complete;
   }
 
   /**
@@ -152,17 +162,25 @@ export class HttpResponseParser {
     return this.buffer;
   }
 
-  private parseStatusLine(): boolean {
+  /** Read one line of the status line, headers or trailers, which share one size limit. Returns `null` when the line is incomplete. */
+  private readHeaderLine(limitError: string): string | null {
     const idx = this.buffer.indexOf("\r\n");
-    if (idx === -1) {
-      if (this.buffer.length > HttpResponseParser.MAX_HEADER_SIZE) {
-        throw new Error("Status line too long");
-      }
-      return false;
+    const lineBytes = idx === -1 ? this.buffer.length : idx + 2;
+    if (this.headerBytes + lineBytes > HttpResponseParser.MAX_HEADER_SIZE) {
+      throw new Error(limitError);
     }
+    if (idx === -1) return null;
 
+    this.headerBytes += lineBytes;
     const line = this.buffer.subarray(0, idx).toString("latin1");
-    this.buffer = this.buffer.subarray(idx + 2);
+    this.buffer = this.buffer.subarray(lineBytes);
+    return line;
+  }
+
+  private parseStatusLine(): boolean {
+    this.headerBytes = 0;
+    const line = this.readHeaderLine("Status line too long");
+    if (line === null) return false;
 
     const match = STATUS_LINE_RE.exec(line);
     if (!match) {
@@ -178,16 +196,8 @@ export class HttpResponseParser {
 
   private parseHeaders(): boolean {
     while (true) {
-      const idx = this.buffer.indexOf("\r\n");
-      if (idx === -1) {
-        if (this.buffer.length > HttpResponseParser.MAX_HEADER_SIZE) {
-          throw new Error("Header section too large");
-        }
-        return false;
-      }
-
-      const line = this.buffer.subarray(0, idx).toString("latin1");
-      this.buffer = this.buffer.subarray(idx + 2);
+      const line = this.readHeaderLine("Header section too large");
+      if (line === null) return false;
 
       if (line === "") {
         this.finalizeHeaders();
@@ -230,7 +240,20 @@ export class HttpResponseParser {
   }
 
   private finalizeHeaders(): void {
-    if (this.requestMethod === "HEAD") {
+    if (this.statusCode >= 100 && this.statusCode < 200) {
+      if (this.onInformational) {
+        this.onInformational(this.statusCode, this.headers, this.rawHeaders);
+      }
+      this.state = ParserState.StatusLine;
+      this.headers = new Map<string, string>();
+      this.rawHeaders = [];
+      this.statusCode = 0;
+      this.statusMessage = "";
+      this.httpVersion = "";
+      return;
+    }
+
+    if (this.requestMethod === "HEAD" || this.statusCode === 204 || this.statusCode === 304) {
       this.finalize();
       return;
     }
@@ -270,24 +293,10 @@ export class HttpResponseParser {
         this.finalize();
         return;
       }
-      this.state = ParserState.Body;
-      return;
-    }
-
-    if (this.statusCode === 204 || this.statusCode === 304 || (this.statusCode >= 100 && this.statusCode < 200)) {
-      if (this.statusCode >= 100 && this.statusCode < 200) {
-        if (this.onInformational) {
-          this.onInformational(this.statusCode, this.headers, this.rawHeaders);
-        }
-        this.state = ParserState.StatusLine;
-        this.headers = new Map<string, string>();
-        this.rawHeaders = [];
-        this.statusCode = 0;
-        this.statusMessage = "";
-        this.httpVersion = "";
-        return;
+      if (!this.onBodyChunk && this.contentLength > HttpResponseParser.MAX_BODY_SIZE) {
+        throw new Error("Response body exceeds maximum size");
       }
-      this.finalize();
+      this.state = ParserState.Body;
       return;
     }
 
@@ -344,39 +353,14 @@ export class HttpResponseParser {
         throw new Error("Chunk size exceeds maximum body size");
       }
 
-      const totalNeeded = idx + 2 + chunkSize + 2;
-      if (this.buffer.length < totalNeeded) return false;
-
       if (chunkSize === 0) {
         this.buffer = this.buffer.subarray(idx + 2);
-        while (true) {
-          const trailerIdx = this.buffer.indexOf("\r\n");
-          if (trailerIdx === -1) return false;
-          if (trailerIdx === 0) {
-            this.buffer = this.buffer.subarray(2);
-            break;
-          }
-          const trailerLine = this.buffer.subarray(0, trailerIdx).toString("latin1");
-          this.buffer = this.buffer.subarray(trailerIdx + 2);
-          const colonIdx = trailerLine.indexOf(":");
-          if (colonIdx > 0) {
-            const name = trailerLine.substring(0, colonIdx);
-            const value = trailerLine.substring(colonIdx + 1).trim();
-            this.rawHeaders.push([name, value]);
-            const lower = name.toLowerCase();
-            if (lower !== "transfer-encoding" && lower !== "content-length" && lower !== "host" && lower !== "trailer") {
-              const existing = this.headers.get(lower);
-              if (existing !== undefined) {
-                this.headers.set(lower, existing + ", " + value);
-              } else {
-                this.headers.set(lower, value);
-              }
-            }
-          }
-        }
-        this.finalize();
+        this.state = ParserState.Trailers;
         return true;
       }
+
+      const totalNeeded = idx + 2 + chunkSize + 2;
+      if (this.buffer.length < totalNeeded) return false;
 
       const chunkData = Buffer.from(this.buffer.subarray(idx + 2, idx + 2 + chunkSize));
       this.emitOrAccumulate(chunkData);
@@ -387,6 +371,34 @@ export class HttpResponseParser {
       }
 
       this.buffer = this.buffer.subarray(totalNeeded);
+    }
+  }
+
+  private parseTrailers(): boolean {
+    while (true) {
+      const line = this.readHeaderLine("Header section too large");
+      if (line === null) return false;
+
+      if (line === "") {
+        this.finalize();
+        return true;
+      }
+
+      const colonIdx = line.indexOf(":");
+      if (colonIdx > 0) {
+        const name = line.substring(0, colonIdx);
+        const value = line.substring(colonIdx + 1).trim();
+        this.rawHeaders.push([name, value]);
+        const lower = name.toLowerCase();
+        if (lower !== "transfer-encoding" && lower !== "content-length" && lower !== "host" && lower !== "trailer") {
+          const existing = this.headers.get(lower);
+          if (existing !== undefined) {
+            this.headers.set(lower, existing + ", " + value);
+          } else {
+            this.headers.set(lower, value);
+          }
+        }
+      }
     }
   }
 

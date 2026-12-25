@@ -75,19 +75,22 @@ export async function httpProxyConnect(proxy: HttpProxyOptions, targetHost: stri
       let buffer = "";
       const MAX_CONNECT_RESPONSE_SIZE = 16384;
 
-      const onData = (chunk: Buffer) => {
-        buffer += chunk.toString("latin1");
-        if (buffer.length > MAX_CONNECT_RESPONSE_SIZE) {
+      const onReadable = () => {
+        let chunk: Buffer | null;
+        while ((chunk = socket.read() as Buffer | null) !== null) {
+          buffer += chunk.toString("latin1");
+        }
+        const headerEnd = buffer.indexOf("\r\n\r\n");
+        if (headerEnd < 0 && buffer.length > MAX_CONNECT_RESPONSE_SIZE) {
           settled = true;
           if (timer) clearTimeout(timer);
-          socket.removeListener("data", onData);
+          socket.removeListener("readable", onReadable);
           socket.destroy();
           reject(new ProxyError("Proxy CONNECT response headers exceed size limit"));
           return;
         }
-        const headerEnd = buffer.indexOf("\r\n\r\n");
         if (headerEnd >= 0) {
-          socket.removeListener("data", onData);
+          socket.removeListener("readable", onReadable);
 
           const statusLine = buffer.substring(0, buffer.indexOf("\r\n"));
           const match = /^HTTP\/\d\.\d\s+(\d{3})/.exec(statusLine);
@@ -121,7 +124,7 @@ export async function httpProxyConnect(proxy: HttpProxyOptions, targetHost: stri
         }
       };
 
-      socket.on("data", onData);
+      socket.on("readable", onReadable);
     });
 
     socket.once("error", (err) => {

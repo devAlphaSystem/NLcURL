@@ -88,7 +88,13 @@ export async function decompressBody(body: Buffer, contentEncoding: string | und
   return result;
 }
 
-function createSingleDecompressStream(encoding: string): Transform | null {
+/**
+ * Create a streaming decompressor for one encoding.
+ *
+ * @param {string | undefined} encoding - Encoding name in lower case.
+ * @returns {Transform | null} Transform stream, or `null` if no decompression is needed.
+ */
+export function createDecompressStream(encoding: string | undefined): Transform | null {
   switch (encoding) {
     case "gzip":
     case "x-gzip":
@@ -114,53 +120,16 @@ function createSingleDecompressStream(encoding: string): Transform | null {
 }
 
 /**
- * Create a streaming decompressor for the given `Content-Encoding`.
+ * Create the decompressors for the given `Content-Encoding`, in the order in which the data passes them.
  *
  * @param {string | undefined} contentEncoding - Comma-separated encoding list.
- * @returns {Transform | null} Transform stream, or `null` if no decompression is needed.
+ * @returns {Transform[]} One stream for each encoding that needs decompression.
  */
-export function createDecompressStream(contentEncoding: string | undefined): Transform | null {
-  if (!contentEncoding) return null;
-
-  const encodings = parseEncodings(contentEncoding);
-  if (encodings.length === 0) return null;
-
-  if (encodings.length === 1) {
-    return createSingleDecompressStream(encodings[0]!);
-  }
-
-  const decompressors: Transform[] = [];
-  for (let i = encodings.length - 1; i >= 0; i--) {
-    const d = createSingleDecompressStream(encodings[i]!);
-    if (d) decompressors.push(d);
-  }
-
-  if (decompressors.length === 0) return null;
-  if (decompressors.length === 1) return decompressors[0]!;
-
-  for (let i = 0; i < decompressors.length - 1; i++) {
-    decompressors[i]!.pipe(decompressors[i + 1]!);
-  }
-
-  const first = decompressors[0]!;
-  const last = decompressors[decompressors.length - 1]!;
-
-  const compound = new Transform({
-    transform(chunk, _encoding, callback) {
-      first.write(chunk, _encoding, callback);
-    },
-    flush(callback) {
-      first.end();
-      last.once("end", () => {
-        callback();
-      });
-    },
-  });
-
-  last.on("data", (chunk: Buffer) => compound.push(chunk));
-  last.on("error", (err: Error) => compound.destroy(err));
-
-  return compound;
+export function createDecompressStreams(contentEncoding: string | undefined): Transform[] {
+  return parseEncodings(contentEncoding ?? "")
+    .reverse()
+    .map((encoding) => createDecompressStream(encoding))
+    .filter((stream) => stream !== null);
 }
 
 /** Return the default `Accept-Encoding` header value for this runtime. */

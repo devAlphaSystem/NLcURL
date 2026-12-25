@@ -6,7 +6,6 @@ export interface ParsedArgs {
   method: string;
   headers: Array<[string, string]>;
   data: string | null;
-  dataRaw: string | null;
   output: string | null;
   impersonate: string | null;
   ja3: string | null;
@@ -21,6 +20,7 @@ export interface ParsedArgs {
   httpVersion: string | null;
   verbose: boolean;
   silent: boolean;
+  showError: boolean;
   compressed: boolean;
   head: boolean;
   include: boolean;
@@ -37,7 +37,6 @@ const DEFAULTS: ParsedArgs = {
   method: "GET",
   headers: [],
   data: null,
-  dataRaw: null,
   output: null,
   impersonate: null,
   ja3: null,
@@ -52,6 +51,7 @@ const DEFAULTS: ParsedArgs = {
   httpVersion: null,
   verbose: false,
   silent: false,
+  showError: false,
   compressed: false,
   head: false,
   include: false,
@@ -63,11 +63,15 @@ const DEFAULTS: ParsedArgs = {
   userAgent: null,
 };
 
+/** Short flags that take a value. */
+const SHORT_VALUE_FLAGS = "XHdAoxUmbc";
+
 /**
  * Parses a process.argv-style argument array into a structured ParsedArgs object.
  *
  * @param {string[]} argv - The raw argument array (typically `process.argv`).
  * @returns {ParsedArgs} The parsed CLI arguments with defaults applied.
+ * @throws {Error} If a flag is unknown, a value is missing or not expected, or there is more than one URL.
  */
 export function parseArgs(argv: string[]): ParsedArgs {
   const result: ParsedArgs = { ...DEFAULTS, headers: [] };
@@ -83,6 +87,16 @@ export function parseArgs(argv: string[]): ParsedArgs {
       const value = arg.substring(eqIdx + 1);
       processLongFlag(flag, value, result);
       i++;
+      continue;
+    }
+
+    if (arg === "--") {
+      for (const url of args.slice(i + 1)) setUrl(result, url);
+      break;
+    }
+
+    if (arg.length > 2 && arg.startsWith("-") && !arg.startsWith("--")) {
+      args.splice(i, 1, ...splitShortFlags(arg));
       continue;
     }
 
@@ -105,13 +119,8 @@ export function parseArgs(argv: string[]): ParsedArgs {
       case "-d":
       case "--data":
       case "--data-ascii":
-        result.data = requireNext(args, ++i, arg);
-        if (result.method === "GET") result.method = "POST";
-        break;
-
       case "--data-raw":
-        result.dataRaw = requireNext(args, ++i, arg);
-        if (result.method === "GET") result.method = "POST";
+        appendData(result, requireNext(args, ++i, arg));
         break;
 
       case "-A":
@@ -143,6 +152,11 @@ export function parseArgs(argv: string[]): ParsedArgs {
       case "-s":
       case "--silent":
         result.silent = true;
+        break;
+
+      case "-S":
+      case "--show-error":
+        result.showError = true;
         break;
 
       case "--compressed":
@@ -231,9 +245,8 @@ export function parseArgs(argv: string[]): ParsedArgs {
         break;
 
       default:
-        if (!arg.startsWith("-") && !result.url) {
-          result.url = arg;
-        }
+        if (arg.startsWith("-")) throw new Error(`Unknown flag ${arg}. Use --help for usage.`);
+        setUrl(result, arg);
         break;
     }
 
@@ -248,6 +261,38 @@ function requireNext(args: string[], idx: number, flag: string): string {
     throw new Error(`Flag ${flag} requires a value`);
   }
   return args[idx]!;
+}
+
+/** Splits joined short flags as curl does: `-kv` is `-k -v`, and `-XPOST` is `-X POST`. */
+function splitShortFlags(arg: string): string[] {
+  const parts: string[] = [];
+  for (let i = 1; i < arg.length; i++) {
+    const letter = arg[i]!;
+    if (letter === "-") {
+      parts.push("-");
+      break;
+    }
+    parts.push(`-${letter}`);
+    if (SHORT_VALUE_FLAGS.includes(letter)) {
+      const value = arg.substring(i + 1);
+      if (value) parts.push(value);
+      break;
+    }
+  }
+  return parts;
+}
+
+function setUrl(result: ParsedArgs, value: string): void {
+  if (!value) return;
+  if (result.url) {
+    throw new Error("Too many arguments. Give one URL, and put values that contain spaces in quotes.");
+  }
+  result.url = value;
+}
+
+function appendData(result: ParsedArgs, value: string): void {
+  result.data = result.data ? `${result.data}&${value}` : value;
+  if (result.method === "GET") result.method = "POST";
 }
 
 function processLongFlag(flag: string, value: string, result: ParsedArgs): void {
@@ -297,14 +342,11 @@ function processLongFlag(flag: string, value: string, result: ParsedArgs): void 
     }
     case "--data":
     case "--data-ascii":
-      result.data = value;
-      if (result.method === "GET") result.method = "POST";
-      break;
     case "--data-raw":
-      result.dataRaw = value;
-      if (result.method === "GET") result.method = "POST";
+      appendData(result, value);
       break;
     default:
-      break;
+      parseArgs(["", "", flag]);
+      throw new Error(`Flag ${flag} does not take a value. Use ${flag} alone.`);
   }
 }

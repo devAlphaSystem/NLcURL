@@ -2,7 +2,7 @@
 
 import * as fs from "node:fs";
 import * as process from "node:process";
-import { parseArgs } from "./args.js";
+import { parseArgs, type ParsedArgs } from "./args.js";
 import { formatOutput, formatVerboseRequest, printHelp } from "./output.js";
 import { request } from "../core/client.js";
 import { CookieJar } from "../cookies/jar.js";
@@ -10,7 +10,13 @@ import { listProfiles } from "../fingerprints/database.js";
 import type { NLcURLRequest, HttpMethod } from "../core/request.js";
 
 async function main(): Promise<void> {
-  const args = parseArgs(process.argv);
+  let args: ParsedArgs;
+  try {
+    args = parseArgs(process.argv);
+  } catch (err) {
+    process.stderr.write(`Error: ${(err as Error).message}\n`);
+    process.exit(1);
+  }
 
   if (args.help) {
     process.stdout.write(printHelp() + "\n");
@@ -58,7 +64,11 @@ async function main(): Promise<void> {
     headers["cookie"] = args.cookies;
   }
 
-  const body = args.data ?? args.dataRaw ?? undefined;
+  const body = args.data ?? undefined;
+
+  if (body !== undefined && !Object.keys(headers).some((key) => key.toLowerCase() === "content-type")) {
+    headers["content-type"] = "application/x-www-form-urlencoded";
+  }
 
   const req: NLcURLRequest = {
     url,
@@ -119,25 +129,20 @@ async function main(): Promise<void> {
       fs.writeFileSync(args.cookieJar, cookieJar.toNetscapeString());
     }
 
-    const output = formatOutput(response, args);
-
     if (args.output) {
       fs.writeFileSync(args.output, response.rawBody);
       if (!args.silent) {
         process.stderr.write(`Written to ${args.output}\n`);
       }
     } else {
-      process.stdout.write(output);
-      if (output.length > 0 && !output.endsWith("\n")) {
-        process.stdout.write("\n");
-      }
+      process.stdout.write(formatOutput(response, args));
     }
 
     if (!response.ok && !args.silent) {
       process.exit(22);
     }
   } catch (err) {
-    if (!args.silent) {
+    if (!args.silent || args.showError) {
       const message = err instanceof Error ? err.message : String(err);
       process.stderr.write(`nlcurl: ${message}\n`);
     }
