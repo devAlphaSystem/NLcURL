@@ -164,7 +164,7 @@ describe("AltSvcStore", () => {
         const wrong = new AltSvcStore({ maxEntries: 2 });
         wrong.totalEntries = 5;
         wrong.parseHeader("https://a.com", 'h2=":1"');
-        console.log(store.size, store.lookup("https://a.com").port, wrong.lookup("https://a.com").port);
+        console.log([store.size, store.lookup("https://a.com").port, wrong.lookup("https://a.com").port].join(" "));
       `;
       const child = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", code], { timeout: 10000, encoding: "utf8" });
       assert.equal(child.stdout.trim(), "2 1 1", child.stderr);

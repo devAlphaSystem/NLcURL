@@ -149,7 +149,7 @@ describe("HTTP/1.1 client when the connection closes", () => {
         head = text;
         const socket = net.connect(server.address().port, "127.0.0.1");
         try {
-          console.log((await sendH1StreamingRequest(socket, { url: "http://127.0.0.1/" })).status);
+          console.log(String((await sendH1StreamingRequest(socket, { url: "http://127.0.0.1/" })).status));
         } catch (error) {
           console.log(error.message);
         }

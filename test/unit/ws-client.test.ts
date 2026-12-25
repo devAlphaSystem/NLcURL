@@ -184,7 +184,7 @@ describe("WebSocketClient with invalid data from the server", () => {
 
   it("calls an error listener that throws once", { timeout: 5000 }, async (t) => {
     const listeners = `client.on("error", (err) => { console.log(err.code); throw new Error("from error"); });
-      client.on("close", (code) => console.log(code));`;
+      client.on("close", (code) => console.log(String(code)));`;
     const lines = await printedBy(t, listeners, [frame(FIN | RSV1 | TEXT, Buffer.from([0xff, 0xff, 0xff, 1, 2, 3]))]);
     assert.deepEqual(lines, ["ERR_WS_PROTOCOL", "from error", "1007"]);
   });
@@ -198,7 +198,7 @@ describe("WebSocketClient with invalid data from the server", () => {
 
 describe("WebSocketClient order of compressed messages", () => {
   it("delivers the rest after a listener throws, and reports each exception", { timeout: 5000 }, async (t) => {
-    const listeners = `for (const event of ["message", "close"]) client.on(event, (value) => { console.log(value); throw new Error("from " + value); });`;
+    const listeners = `for (const event of ["message", "close"]) client.on(event, (value) => { console.log(String(value)); throw new Error("from " + value); });`;
     const lines = await printedBy(t, listeners, [frame(FIN | RSV1 | TEXT, deflate("one")), frame(FIN | TEXT, Buffer.from("two"))]);
     assert.deepEqual(lines, ["one", "two", "from one", "from two", "1006", "from 1006"]);
   });
