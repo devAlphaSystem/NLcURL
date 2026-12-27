@@ -3,6 +3,7 @@ import { strict as assert } from "node:assert";
 import { execFile } from "node:child_process";
 import { once } from "node:events";
 import * as http from "node:http";
+import * as https from "node:https";
 import * as dns from "node:dns";
 import * as net from "node:net";
 import type { AddressInfo } from "node:net";
@@ -78,6 +79,9 @@ describe("WebSocketClient fragments with compression negotiated", () => {
 });
 
 const deflate = (data: string | Buffer) => deflateRawSync(data, { finishFlush: constants.Z_SYNC_FLUSH }).subarray(0, -4);
+
+/** Wait for the close event. Unlike once(), it does not reject when an error event comes first. */
+const closeOf = (client: WebSocketClient) => new Promise((resolve) => client.once("close", resolve));
 
 /** Record the events of a client in order. */
 function record(client: WebSocketClient): unknown[] {
@@ -215,6 +219,22 @@ describe("WebSocketClient order of compressed messages", () => {
   });
 });
 
+describe("WebSocketClient with a certificate revocation list and stealth", () => {
+  it("reports an error and does not connect", { timeout: 2000 }, async (t) => {
+    const server = net.createServer();
+    let connections = 0;
+    server.on("connection", () => connections++);
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    t.after(() => server.close());
+    const client = new WebSocketClient(`wss://localhost:${(server.address() as AddressInfo).port}/`, { stealth: true, insecure: true, tls: { crl: "list" } });
+    const [err] = await once(client, "error");
+    assert.equal(err.message, "Stealth TLS does not support certificate revocation lists");
+    assert.equal(client.state, "closed");
+    assert.equal(connections, 0);
+  });
+});
+
 for (const [name, secure, options] of [
   ["ws", false, {}],
   ["wss", true, {}],
@@ -227,7 +247,9 @@ for (const [name, secure, options] of [
       const server = secure && handshake ? tls.createServer(createSelfSignedCert()) : plain;
       let markClosed = () => {};
       const closed = new Promise<void>((resolve) => (markClosed = resolve));
+      const sockets: net.Socket[] = [];
       server.on("connection", (raw: net.Socket) => {
+        sockets.push(raw);
         raw.on("error", () => {});
         raw.on("close", markClosed);
         t.after(() => raw.destroy());
@@ -241,7 +263,7 @@ for (const [name, secure, options] of [
       await once(server, "listening");
       t.after(() => server.close());
       const client = new WebSocketClient(`${secure ? "wss" : "ws"}://localhost:${(server.address() as AddressInfo).port}/`, { insecure: true, ...options, ...extra });
-      return { client, events: record(client), closed };
+      return { client, events: record(client), closed, sockets };
     }
     const accept = (peer: Duplex, key: string) => void peer.write(`HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: ${computeAcceptKey(key)}\r\n\r\n`);
 
@@ -250,13 +272,49 @@ for (const [name, secure, options] of [
       ["a wrong accept key", (peer) => void peer.write("HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: no\r\n\r\n"), {}, "ERR_WS_UPGRADE"],
       ["an invalid client header", () => {}, { headers: { "X-A": "a\r\nb" } }, "ERR_VALIDATION"],
       ["a server that does not answer", () => {}, { timeout: 150 }, "ERR_WS_TIMEOUT"],
+      ["a server that hangs up", (peer) => void peer.end(), {}, "ERR_WS_UPGRADE"],
+      ["a server that hangs up during its answer", (peer) => void peer.end("HTTP/1.1 101 Switching"), {}, "ERR_WS_UPGRADE"],
     ];
     for (const [reason, answer, extra, code] of failures) {
-      it(`closes the socket after ${reason}`, { timeout: 2000 }, async (t) => {
+      it(`closes the socket and reports an error and one close after ${reason}`, { timeout: 2000 }, async (t) => {
         const { client, events, closed } = await connect(t, answer, extra);
-        await closed;
-        assert.deepEqual(events, [code]);
+        await Promise.all([closed, closeOf(client)]);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        assert.deepEqual(events, [code, 1006]);
         assert.equal(client.state, "closed");
+      });
+    }
+
+    it("reports an error and one close when nothing listens on the port", { timeout: 2000 }, async () => {
+      const client = new WebSocketClient(`${secure ? "wss" : "ws"}://127.0.0.1:1/`, options);
+      const events = record(client);
+      await closeOf(client);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      assert.deepEqual([events.length, typeof events[0], events[1], client.state], [2, "string", 1006, "closed"]);
+    });
+
+    it("delivers a message and the end that come together with the answer", { timeout: 2000 }, async (t) => {
+      const { client, events } = await connect(t, (peer, key) => {
+        accept(peer, key);
+        peer.end(frame(FIN | TEXT, Buffer.from("hi")));
+      });
+      await once(client, "close");
+      assert.deepEqual([events, client.state], [["open", "hi", 1006], "closed"]);
+    });
+
+    for (const [when, act, expected] of [
+      ["reports an error and one close when an open connection breaks", () => {}, ["open", "ECONNRESET", 1006]],
+      ["reports only a close when the connection breaks after close()", (client: WebSocketClient) => client.close(), ["open", 1006]],
+    ] as const) {
+      it(when, { timeout: 2000 }, async (t) => {
+        const { client, events, sockets } = await connect(t, accept);
+        await once(client, "open");
+        act(client);
+        const ended = closeOf(client);
+        sockets[0]!.resetAndDestroy();
+        await ended;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        assert.deepEqual([events, client.state], [expected, "closed"]);
       });
     }
 
@@ -321,3 +379,29 @@ for (const [name, secure, options] of [
     });
   });
 }
+
+describe("WebSocketClient with an IPv6 address", () => {
+  for (const [scheme, origin, options] of [
+    ["ws", "http", {}],
+    ["wss", "https", { stealth: true, insecure: true }],
+  ] as const) {
+    it(`connects over ${scheme} without a DNS lookup, and keeps the brackets in its headers`, { timeout: 2000 }, async (t) => {
+      const server = scheme === "ws" ? http.createServer() : https.createServer(createSelfSignedCert());
+      let headers: http.IncomingHttpHeaders = {};
+      server.on("upgrade", (req: http.IncomingMessage, socket: Duplex) => {
+        t.after(() => socket.destroy());
+        socket.on("error", () => {});
+        headers = req.headers;
+        socket.write(`HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: ${computeAcceptKey(headers["sec-websocket-key"]!)}\r\n\r\n`);
+      });
+      server.listen(0, "::1");
+      await once(server, "listening");
+      t.after(() => server.close());
+      const lookup = t.mock.method(dns.default, "lookup");
+      const host = `[::1]:${(server.address() as AddressInfo).port}`;
+      const client = new WebSocketClient(`${scheme}://${host}/`, options);
+      await once(client, "open");
+      assert.deepEqual([headers.host, headers.origin, lookup.mock.callCount()], [host, `${origin}://${host}`, 0]);
+    });
+  }
+});

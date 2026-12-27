@@ -1,99 +1,30 @@
-import { createHash, createECDH, diffieHellman, createPublicKey, createPrivateKey, createVerify, verify as cryptoVerify, X509Certificate, timingSafeEqual, type KeyObject } from "node:crypto";
+import { createHash, timingSafeEqual, type Hash, type KeyObject } from "node:crypto";
 import { rootCertificates } from "node:tls";
 import * as net from "node:net";
 import { BufferReader } from "../../utils/buffer-reader.js";
 import { BufferWriter } from "../../utils/buffer-writer.js";
-import { RecordType, HandshakeType, ProtocolVersion, CipherSuite, NamedGroup, AlertDescription, SignatureScheme, ExtensionType } from "../constants.js";
+import { RecordType, HandshakeType, ProtocolVersion, CipherSuite, AlertDescription, ExtensionType } from "../constants.js";
 import { TLSError } from "../../core/errors.js";
 import type { BrowserProfile } from "../../fingerprints/types.js";
-import { buildClientHello, buildClientHelloWithECH, generateKeyShare, type ClientHelloResult, type ClientHelloECHResult, type KeyShareEntry } from "./client-hello.js";
+import { buildClientHello, buildClientHelloWithECH, buildRetryClientHello, computeSharedSecret, generateKeyShare, hasInnerHello, readClientOffer, readOfferedValues, type ClientHello, type HelloRetry } from "./client-hello.js";
 import { readRecord, writeRecord, wrapEncryptedRecord, unwrapEncryptedRecord, type AEADAlgorithm, type TLSRecord } from "./record-layer.js";
-import { type HashAlgorithm, hkdfExtract, hkdfExpandLabel, deriveHandshakeKeys, deriveApplicationKeys, keyIVLengths, computeFinishedVerifyData, deriveSecret } from "./key-schedule.js";
+import { type HashAlgorithm, hkdfExtract, hkdfExpandLabel, deriveHandshakeKeys, deriveApplicationKeys, keyIVLengths, computeFinishedVerifyData, deriveSecret, zeroKey } from "./key-schedule.js";
 import { performTLS12Handshake, type TLS12HandshakeContext } from "./tls12-handshake.js";
-import { verifyPinnedPublicKey } from "../pin-verification.js";
-import type { ECHEncryptionParams } from "../ech.js";
+import { authenticateServerCertificate, decodeMessage, decompressCertificate, verifyServerProof, type ServerCertificatePolicy } from "./certificate.js";
+import { readECHConfigList, type ECHEncryptionParams } from "../ech.js";
 
-function isTLS13CipherSuite(suite: number): boolean {
-  return suite >= 0x1300 && suite <= 0x13ff;
-}
+/** Supported cipher suites of TLS 1.3. */
+const TLS13_SUITES: ReadonlyMap<number, { name: string; hash: HashAlgorithm; aead: AEADAlgorithm }> = new Map([
+  [CipherSuite.TLS_AES_128_GCM_SHA256, { name: "TLS_AES_128_GCM_SHA256", hash: "sha256", aead: "aes-128-gcm" }],
+  [CipherSuite.TLS_AES_256_GCM_SHA384, { name: "TLS_AES_256_GCM_SHA384", hash: "sha384", aead: "aes-256-gcm" }],
+  [CipherSuite.TLS_CHACHA20_POLY1305_SHA256, { name: "TLS_CHACHA20_POLY1305_SHA256", hash: "sha256", aead: "chacha20-poly1305" }],
+]);
 
-function cipherToHash(suite: number): HashAlgorithm {
-  switch (suite) {
-    case CipherSuite.TLS_AES_256_GCM_SHA384:
-      return "sha384";
-    default:
-      return "sha256";
-  }
-}
+/** Random of a ServerHello that is a HelloRetryRequest (RFC 8446 section 4.1.3). */
+const HELLO_RETRY_RANDOM = Buffer.from("cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c", "hex");
 
-function cipherToAEAD(suite: number): AEADAlgorithm {
-  switch (suite) {
-    case CipherSuite.TLS_AES_128_GCM_SHA256:
-      return "aes-128-gcm";
-    case CipherSuite.TLS_AES_256_GCM_SHA384:
-      return "aes-256-gcm";
-    case CipherSuite.TLS_CHACHA20_POLY1305_SHA256:
-      return "chacha20-poly1305";
-    default:
-      return "aes-128-gcm";
-  }
-}
-
-function cipherName(suite: number): string {
-  switch (suite) {
-    case CipherSuite.TLS_AES_128_GCM_SHA256:
-      return "TLS_AES_128_GCM_SHA256";
-    case CipherSuite.TLS_AES_256_GCM_SHA384:
-      return "TLS_AES_256_GCM_SHA384";
-    case CipherSuite.TLS_CHACHA20_POLY1305_SHA256:
-      return "TLS_CHACHA20_POLY1305_SHA256";
-    default:
-      return "unknown";
-  }
-}
-
-function computeSharedSecret(serverGroup: number, serverPublicKey: Buffer, clientKeyShares: KeyShareEntry[]): Buffer {
-  const clientKS = clientKeyShares.find((ks) => ks.group === serverGroup);
-  if (!clientKS) {
-    throw new TLSError(`Server selected group 0x${serverGroup.toString(16)} but we did not offer it`);
-  }
-
-  switch (serverGroup) {
-    case NamedGroup.X25519: {
-      const privKey = createPrivateKey({
-        key: buildX25519PKCS8(clientKS.privateKey),
-        format: "der",
-        type: "pkcs8",
-      });
-      const pubKey = createPublicKey({
-        key: buildX25519SPKI(serverPublicKey),
-        format: "der",
-        type: "spki",
-      });
-      return Buffer.from(diffieHellman({ privateKey: privKey, publicKey: pubKey }));
-    }
-    case NamedGroup.SECP256R1:
-    case NamedGroup.SECP384R1:
-    case NamedGroup.SECP521R1: {
-      const curveName = serverGroup === NamedGroup.SECP256R1 ? "prime256v1" : serverGroup === NamedGroup.SECP384R1 ? "secp384r1" : "secp521r1";
-      const ecdh = createECDH(curveName);
-      ecdh.setPrivateKey(clientKS.privateKey);
-      return Buffer.from(ecdh.computeSecret(serverPublicKey));
-    }
-    default:
-      throw new TLSError(`Unsupported key exchange group: 0x${serverGroup.toString(16)}`);
-  }
-}
-
-function buildX25519PKCS8(rawPrivate: Buffer): Buffer {
-  const header = Buffer.from([0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x6e, 0x04, 0x22, 0x04, 0x20]);
-  return Buffer.concat([header, rawPrivate]);
-}
-
-function buildX25519SPKI(rawPublic: Buffer): Buffer {
-  const header = Buffer.from([0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x6e, 0x03, 0x21, 0x00]);
-  return Buffer.concat([header, rawPublic]);
-}
+/** Ends of the server random that show a downgrade to TLS 1.2, and to an older version (RFC 8446 section 4.1.3). */
+const DOWNGRADE_MARKERS = [Buffer.from("444f574e47524401", "hex"), Buffer.from("444f574e47524400", "hex")];
 
 /** Result of a completed TLS handshake containing negotiated parameters and keys. */
 export interface HandshakeResult {
@@ -140,206 +71,103 @@ export interface HandshakeResult {
  * @param {net.Socket} socket - Connected TCP socket.
  * @param {BrowserProfile} profile - Browser profile controlling extension and cipher order.
  * @param {string} hostname - Server hostname for SNI and certificate verification.
- * @param {boolean} insecure - Skip certificate chain validation.
+ * @param {boolean} insecure - Skip the chain, validity and hostname checks of the certificate.
  * @param {string|string[]} [pinnedPublicKey] - Optional SPKI pin(s) to verify.
  * @param {ECHEncryptionParams} [echParams] - Optional ECH encryption parameters.
+ * @param {string[]} [trustedRoots] - Trusted root certificates in PEM format.
  * @returns {Promise<HandshakeResult>} Handshake result with traffic keys and connection metadata.
  */
-export async function performHandshake(socket: net.Socket, profile: BrowserProfile, hostname: string, insecure: boolean, pinnedPublicKey?: string | string[], echParams?: ECHEncryptionParams): Promise<HandshakeResult> {
-  let clientHello: ClientHelloResult;
-  let echResult: ClientHelloECHResult | null = null;
-
-  if (echParams) {
-    echResult = buildClientHelloWithECH(profile, hostname, echParams);
-    clientHello = echResult;
-  } else {
-    clientHello = buildClientHello(profile, hostname);
-  }
+export async function performHandshake(socket: net.Socket, profile: BrowserProfile, hostname: string, insecure: boolean, pinnedPublicKey?: string | string[], echParams?: ECHEncryptionParams, trustedRoots: readonly string[] = rootCertificates): Promise<HandshakeResult> {
+  const policy: ServerCertificatePolicy = { hostname, insecure, pinnedPublicKey, trustedRoots };
+  let clientHello: ClientHello = echParams ? buildClientHelloWithECH(profile, hostname, echParams) : buildClientHello(profile, hostname);
 
   const reader = new HandshakeRecordReader(socket);
-
   await socketWrite(socket, clientHello.record);
 
-  let transcriptHash = createHash("sha256");
-
-  if (echResult) {
-    transcriptHash.update(echResult.innerHandshakeMessage);
-  } else {
-    transcriptHash.update(clientHello.handshakeMessage);
-  }
-
-  let outerTranscriptHash: ReturnType<typeof createHash> | null = null;
-  if (echResult) {
-    outerTranscriptHash = createHash("sha256");
-    outerTranscriptHash.update(clientHello.handshakeMessage);
-  }
-
-  let serverHelloRecord = await reader.read();
-  if (serverHelloRecord.type === RecordType.CHANGE_CIPHER_SPEC) {
-    serverHelloRecord = await reader.read();
-  }
-  if (serverHelloRecord.type !== RecordType.HANDSHAKE) {
-    if (serverHelloRecord.type === RecordType.ALERT) {
-      const alertLevel = serverHelloRecord.fragment[0];
-      const alertDesc = serverHelloRecord.fragment[1];
-      throw new TLSError(`Server sent alert: level=${alertLevel} desc=${alertDesc}`, alertDesc);
-    }
-    throw new TLSError("Expected Handshake record, got type " + serverHelloRecord.type);
-  }
-
-  const shReader = new BufferReader(serverHelloRecord.fragment);
-  const shType = shReader.readUInt8();
-  if (shType !== HandshakeType.SERVER_HELLO) {
-    throw new TLSError("Expected ServerHello, got handshake type " + shType);
-  }
-
-  const shLength = shReader.readUInt24();
-  const shBody = shReader.readBytes(shLength);
-
-  let echAccepted = false;
-  if (echResult) {
-    echAccepted = checkECHAcceptConfirmation(echResult.innerHandshakeMessage, serverHelloRecord.fragment, shBody);
-    if (!echAccepted) {
-      transcriptHash = outerTranscriptHash!;
-    }
-  }
-  outerTranscriptHash = null;
-
-  transcriptHash.update(serverHelloRecord.fragment);
-
-  const sh = parseServerHello(shBody);
-
-  const isTLS12 = sh.selectedVersion === ProtocolVersion.TLS_1_2 && !isTLS13CipherSuite(sh.cipherSuite);
-
-  if (isTLS12) {
-    let alpnFromSH: string | null = null;
-    let extendedMasterSecret = false;
-    {
-      const shBodyReader = new BufferReader(shBody);
-      shBodyReader.readBytes(2);
-      shBodyReader.readBytes(32);
-      const sidLen = shBodyReader.readUInt8();
-      shBodyReader.readBytes(sidLen);
-      shBodyReader.readBytes(2);
-      shBodyReader.readBytes(1);
-      if (shBodyReader.remaining > 0) {
-        const extLen = shBodyReader.readUInt16();
-        const extEnd = shBodyReader.position + extLen;
-        while (shBodyReader.position < extEnd) {
-          const extType = shBodyReader.readUInt16();
-          const extDataLen = shBodyReader.readUInt16();
-          const extData = shBodyReader.readBytes(extDataLen);
-          if (extType === 0x0010) {
-            const alpnR = new BufferReader(extData);
-            const listLen = alpnR.readUInt16();
-            if (listLen > 0) {
-              const protoLen = alpnR.readUInt8();
-              alpnFromSH = alpnR.readBytes(protoLen).toString("ascii");
-            }
-          } else if (extType === ExtensionType.EXTENDED_MASTER_SECRET) {
-            extendedMasterSecret = true;
-          }
-        }
-      }
-    }
-
+  let { reply, rest } = await readServerHello(reader, Buffer.alloc(0));
+  if (negotiateVersion(reply, clientHello.handshakeMessage) === ProtocolVersion.TLS_1_2) {
+    if (hasInnerHello(clientHello)) throw rejectedECH();
     const ctx: TLS12HandshakeContext = {
       clientRandom: clientHello.clientRandom,
-      serverRandom: sh.serverRandom,
-      cipherSuite: sh.cipherSuite,
-      keyShares: clientHello.keyShares,
-      hostname,
-      insecure,
-      pinnedPublicKey,
-      extendedMasterSecret,
+      serverRandom: reply.random,
+      cipherSuite: reply.cipherSuite,
+      clientHello: clientHello.handshakeMessage,
+      ...policy,
+      extendedMasterSecret: reply.extensions.has(ExtensionType.EXTENDED_MASTER_SECRET),
     };
-
-    const handshakeMessages = [clientHello.handshakeMessage, serverHelloRecord.fragment];
-    const result = await performTLS12Handshake(socket, ctx, handshakeMessages, reader);
-    result.alpnProtocol = alpnFromSH;
+    const alpn = reply.extensions.get(ExtensionType.APPLICATION_LAYER_PROTOCOL_NEGOTIATION);
+    const alpnProtocol = alpn ? decodeMessage("ServerHello", () => readAlpn(alpn.data)) : null;
+    const result = await performTLS12Handshake(socket, ctx, [clientHello.handshakeMessage, reply.message], reader, rest);
+    result.alpnProtocol = alpnProtocol;
     return result;
   }
 
-  const negotiatedHash = cipherToHash(sh.cipherSuite);
-  if (negotiatedHash !== "sha256") {
-    transcriptHash = createHash(negotiatedHash);
-    transcriptHash.update(clientHello.handshakeMessage);
-    transcriptHash.update(serverHelloRecord.fragment);
+  const { name: cipher, hash: negotiatedHash, aead } = TLS13_SUITES.get(reply.cipherSuite)!;
+  const ccsRecord = writeRecord(RecordType.CHANGE_CIPHER_SPEC, ProtocolVersion.TLS_1_2, Buffer.from([1]));
+  const isRetry = reply.isRetry;
+  /** Handshake messages before the ServerHello, as the transcript of the connection has them. */
+  let transcript = [answeredHello(clientHello)];
+
+  if (isRetry) {
+    const request = reply;
+    if (rest.length > 0) throw new TLSError("Unexpected data after HelloRetryRequest", AlertDescription.UNEXPECTED_MESSAGE);
+    const retry = readRetry(request, clientHello);
+    transcript = [messageHash(negotiatedHash, transcript[0]!), request.message];
+    if (hasInnerHello(clientHello) && !isECHConfirmed(negotiatedHash, clientHello.innerRandom, transcript.slice(0, 1), request)) throw rejectedECH();
+
+    clientHello = buildRetryClientHello(clientHello, retry);
+    transcript.push(answeredHello(clientHello));
+    await socketWrite(socket, ccsRecord);
+    await socketWrite(socket, clientHello.record);
+
+    ({ reply, rest } = await readServerHello(reader, rest));
+    if (reply.isRetry) throw new TLSError("Received second HelloRetryRequest", AlertDescription.UNEXPECTED_MESSAGE);
+    if (negotiateVersion(reply, clientHello.handshakeMessage) !== ProtocolVersion.TLS_1_3 || reply.cipherSuite !== request.cipherSuite) {
+      throw new TLSError("ServerHello does not match the HelloRetryRequest", AlertDescription.ILLEGAL_PARAMETER);
+    }
+  }
+  if (rest.length > 0) throw new TLSError("Unexpected data after ServerHello", AlertDescription.UNEXPECTED_MESSAGE);
+
+  if (hasInnerHello(clientHello) && !isECHConfirmed(negotiatedHash, clientHello.innerRandom, transcript, reply)) {
+    throw isRetry ? new TLSError("ECH acceptance changed after retry", AlertDescription.ILLEGAL_PARAMETER) : rejectedECH();
   }
 
-  const HRR_RANDOM = Buffer.from("cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c", "hex");
+  const serverShare = readServerShare(reply);
+  const clientShare = clientHello.keyShares.find(({ group }) => group === serverShare.group);
+  if (!clientShare) throw new TLSError("Invalid server key share", AlertDescription.ILLEGAL_PARAMETER);
 
-  if (sh.serverRandom.equals(HRR_RANDOM)) {
-    const ch1Hash = Buffer.from(transcriptHash.copy().digest());
-    transcriptHash = createHash(negotiatedHash);
-    const syntheticMsg = Buffer.alloc(4 + ch1Hash.length);
-    syntheticMsg[0] = 254;
-    syntheticMsg[1] = 0;
-    syntheticMsg[2] = 0;
-    syntheticMsg[3] = ch1Hash.length;
-    ch1Hash.copy(syntheticMsg, 4);
-    transcriptHash.update(syntheticMsg);
-    transcriptHash.update(serverHelloRecord.fragment);
+  const transcriptHash = createHash(negotiatedHash);
+  for (const message of [...transcript, reply.message]) transcriptHash.update(message);
 
-    const requestedGroup = sh.keyShareGroup;
-    if (requestedGroup === 0) {
-      throw new TLSError("HelloRetryRequest without key_share extension");
-    }
+  const { keyLen, ivLen } = keyIVLengths(cipher);
 
-    const newProfile = { ...profile, tls: { ...profile.tls, keyShareGroups: [requestedGroup] } };
-    const ch2 = buildClientHello(newProfile, hostname);
-    if (ch2.keyShares.length === 0) {
-      throw new TLSError(`Cannot satisfy HelloRetryRequest: unsupported group 0x${requestedGroup.toString(16)}`);
-    }
-    clientHello = ch2;
-
-    transcriptHash.update(ch2.handshakeMessage);
-    await socketWrite(socket, ch2.record);
-
-    const sh2Record = await reader.read();
-    if (sh2Record.type !== RecordType.HANDSHAKE) {
-      throw new TLSError("Expected ServerHello after HRR, got type " + sh2Record.type);
-    }
-    const sh2Reader = new BufferReader(sh2Record.fragment);
-    const sh2Type = sh2Reader.readUInt8();
-    if (sh2Type !== HandshakeType.SERVER_HELLO) {
-      throw new TLSError("Expected ServerHello after HRR, got handshake type " + sh2Type);
-    }
-    const sh2Length = sh2Reader.readUInt24();
-    const sh2Body = sh2Reader.readBytes(sh2Length);
-    const sh2 = parseServerHello(sh2Body);
-
-    if (sh2.serverRandom.equals(HRR_RANDOM)) {
-      throw new TLSError("Received second HelloRetryRequest");
-    }
-
-    transcriptHash.update(sh2Record.fragment);
-
-    Object.assign(sh, sh2);
-  }
-
-  const aead = cipherToAEAD(sh.cipherSuite);
-  const { keyLen, ivLen } = keyIVLengths(cipherName(sh.cipherSuite));
-
-  const sharedSecret = computeSharedSecret(sh.keyShareGroup, sh.keySharePublicKey, clientHello.keyShares);
+  const sharedSecret = computeSharedSecret(clientShare, serverShare.key);
 
   const helloHash = Buffer.from(transcriptHash.copy().digest());
   const handshakeKeys = deriveHandshakeKeys(negotiatedHash, sharedSecret, helloHash, keyLen, ivLen);
 
   let serverSeq = 0n;
-  let alpnProtocol: string | null = null;
-  let alpsAccepted = false;
-  let gotFinished = false;
+  const flight: ServerFlight = {
+    next: HandshakeType.ENCRYPTED_EXTENSIONS,
+    optional: null,
+    finished: false,
+    clientHello: answeredHello(clientHello),
+    echAccepted: hasInnerHello(clientHello),
+    policy,
+    transcriptHash,
+    hashAlgorithm: negotiatedHash,
+    serverHandshakeSecret: deriveSecret(negotiatedHash, handshakeKeys.handshakeSecret, "s hs traffic", helloHash),
+    serverPublicKey: null,
+    alpnProtocol: null,
+  };
 
-  let serverCertificates: Buffer[] = [];
-  let serverPublicKeyObj: ReturnType<typeof createPublicKey> | null = null;
+  let hsBuffer: Buffer = Buffer.alloc(0);
 
-  let hsBuffer: Buffer<ArrayBufferLike> = Buffer.alloc(0);
-
-  while (!gotFinished) {
+  while (!flight.finished) {
     const record = await reader.read();
 
     if (record.type === RecordType.CHANGE_CIPHER_SPEC) {
+      checkCompatibilityCCS(record, hsBuffer);
       continue;
     }
 
@@ -349,95 +177,37 @@ export async function performHandshake(socket: net.Socket, profile: BrowserProfi
     }
 
     if (record.type !== RecordType.APPLICATION_DATA) {
-      throw new TLSError(`Unexpected record type during handshake: ${record.type}`);
+      throw new TLSError(`Unexpected record type during handshake: ${record.type}`, AlertDescription.UNEXPECTED_MESSAGE);
     }
 
     const decrypted = unwrapEncryptedRecord(aead, handshakeKeys.serverHandshakeKey, handshakeKeys.serverHandshakeIV, serverSeq++, record);
 
+    if (decrypted.contentType === RecordType.ALERT) {
+      throw new TLSError(`Server alert during handshake: ${decrypted.plaintext[1]}`, decrypted.plaintext[1]);
+    }
     if (decrypted.contentType !== RecordType.HANDSHAKE) {
-      if (decrypted.contentType === RecordType.ALERT) {
-        throw new TLSError("Server sent encrypted alert");
-      }
-      continue;
+      throw new TLSError(`Unexpected record type during handshake: ${decrypted.contentType}`, AlertDescription.UNEXPECTED_MESSAGE);
     }
 
-    hsBuffer = hsBuffer.length > 0 ? Buffer.from(Buffer.concat([hsBuffer, decrypted.plaintext])) : decrypted.plaintext;
-
-    let offset = 0;
-    while (offset < hsBuffer.length) {
-      if (hsBuffer.length - offset < 4) break;
-      const msgType = hsBuffer[offset]!;
-      const msgLen = (hsBuffer[offset + 1]! << 16) | (hsBuffer[offset + 2]! << 8) | hsBuffer[offset + 3]!;
-      const msgEnd = offset + 4 + msgLen;
-      if (msgEnd > hsBuffer.length) break;
-
-      const fullMsg = hsBuffer.subarray(offset, msgEnd);
-
-      if (msgType === HandshakeType.CERTIFICATE_VERIFY) {
-        const cvBody = hsBuffer.subarray(offset + 4, msgEnd);
-        if (!insecure && serverPublicKeyObj) {
-          const preVerifyHash = Buffer.from(transcriptHash.copy().digest());
-          verifyCertificateVerifySignature(cvBody, serverPublicKeyObj, preVerifyHash);
-        }
-        transcriptHash.update(fullMsg);
-        offset = msgEnd;
-        continue;
-      }
-
-      if (msgType === HandshakeType.FINISHED) {
-        const serverFinishedData = hsBuffer.subarray(offset + 4, msgEnd);
-        const serverHandshakeSecret = deriveSecret(negotiatedHash, handshakeKeys.handshakeSecret, "s hs traffic", helloHash);
-        const expectedVerify = computeFinishedVerifyData(negotiatedHash, serverHandshakeSecret, Buffer.from(transcriptHash.copy().digest()));
-        if (!timingSafeEqual(serverFinishedData, expectedVerify)) {
-          throw new TLSError("Server Finished verify_data mismatch");
-        }
-        transcriptHash.update(fullMsg);
-        gotFinished = true;
-        offset = msgEnd;
-        continue;
-      }
-
-      transcriptHash.update(fullMsg);
-
-      switch (msgType) {
-        case HandshakeType.ENCRYPTED_EXTENSIONS: {
-          const eeBody = hsBuffer.subarray(offset + 4, msgEnd);
-          const eeResult = parseEncryptedExtensions(eeBody);
-          alpnProtocol = eeResult.alpn;
-          alpsAccepted = eeResult.alpsAccepted;
-          break;
-        }
-        case HandshakeType.CERTIFICATE: {
-          const certBody = hsBuffer.subarray(offset + 4, msgEnd);
-          serverCertificates = parseCertificateMessage(certBody);
-          if (serverCertificates.length > 0) {
-            const x509 = new X509Certificate(serverCertificates[0]!);
-            serverPublicKeyObj = x509.publicKey;
-          }
-          if (!insecure) {
-            verifyCertificateChain(serverCertificates, hostname);
-          }
-          if (pinnedPublicKey && serverCertificates.length > 0) {
-            verifyPinnedPublicKey(serverCertificates[0]!, pinnedPublicKey);
-          }
-          break;
-        }
-        default:
-          break;
-      }
-
-      offset = msgEnd;
+    hsBuffer = Buffer.concat([hsBuffer, decrypted.plaintext]);
+    for (let part = takeHandshakeMessage(hsBuffer); part && !flight.finished; part = takeHandshakeMessage(hsBuffer)) {
+      processServerMessage(flight, part.message);
+      hsBuffer = part.rest;
     }
-
-    hsBuffer = offset > 0 ? Buffer.from(hsBuffer.subarray(offset)) : hsBuffer;
   }
+  if (hsBuffer.length > 0) throw new TLSError("Unexpected data after the server Finished", AlertDescription.UNEXPECTED_MESSAGE);
 
-  const ccsRecord = writeRecord(RecordType.CHANGE_CIPHER_SPEC, ProtocolVersion.TLS_1_2, Buffer.from([1]));
-  await socketWrite(socket, ccsRecord);
+  if (!isRetry) await socketWrite(socket, ccsRecord);
 
   const clientHandshakeSecret = deriveSecret(negotiatedHash, handshakeKeys.handshakeSecret, "c hs traffic", helloHash);
 
   const serverFinishedHash = Buffer.from(transcriptHash.copy().digest());
+
+  let certificate: Buffer = Buffer.alloc(0);
+  if (flight.isCertificateRequested) {
+    certificate = Buffer.from([HandshakeType.CERTIFICATE, 0, 0, 4, 0, 0, 0, 0]);
+    transcriptHash.update(certificate);
+  }
 
   const finishedHash = Buffer.from(transcriptHash.copy().digest());
   const clientVerifyData = computeFinishedVerifyData(negotiatedHash, clientHandshakeSecret, finishedHash);
@@ -450,15 +220,15 @@ export async function performHandshake(socket: net.Socket, profile: BrowserProfi
 
   transcriptHash.update(finishedMsgBytes);
 
-  const encryptedFlight = wrapEncryptedRecord(aead, handshakeKeys.clientHandshakeKey, handshakeKeys.clientHandshakeIV, 0n, RecordType.HANDSHAKE, finishedMsgBytes);
+  const encryptedFlight = wrapEncryptedRecord(aead, handshakeKeys.clientHandshakeKey, handshakeKeys.clientHandshakeIV, 0n, RecordType.HANDSHAKE, Buffer.concat([certificate, finishedMsgBytes]));
   await socketWrite(socket, encryptedFlight);
 
   const clientFinishedHash = Buffer.from(transcriptHash.copy().digest());
   const appKeys = deriveApplicationKeys(negotiatedHash, handshakeKeys.masterSecret, serverFinishedHash, keyLen, ivLen);
 
   return {
-    alpnProtocol,
-    cipher: cipherName(sh.cipherSuite),
+    alpnProtocol: flight.alpnProtocol,
+    cipher,
     version: "TLSv1.3",
     clientKey: appKeys.clientKey,
     clientIV: appKeys.clientIV,
@@ -474,91 +244,197 @@ export async function performHandshake(socket: net.Socket, profile: BrowserProfi
   };
 }
 
-interface ServerHelloFields {
-  serverRandom: Buffer;
+interface ServerReply {
+  /** Complete handshake message with its header. */
+  message: Buffer;
+  /** The message is a HelloRetryRequest. */
+  isRetry: boolean;
+  legacyVersion: number;
+  random: Buffer;
   sessionId: Buffer;
   cipherSuite: number;
-  keyShareGroup: number;
-  keySharePublicKey: Buffer;
-  selectedVersion: number;
+  compressionMethod: number;
+  /** Extension data by type, with the offset of the data in the message. */
+  extensions: Map<number, { data: Buffer; offset: number }>;
 }
 
-function parseServerHello(body: Buffer): ServerHelloFields {
-  const r = new BufferReader(body);
+/** Read the ServerHello or HelloRetryRequest that comes next, also when it is split over records. */
+async function readServerHello(reader: HandshakeRecordReader, received: Buffer): Promise<{ reply: ServerReply; rest: Buffer }> {
+  for (;;) {
+    if (received.length > 0 && received[0] !== HandshakeType.SERVER_HELLO) throw unexpectedMessage(HandshakeType.SERVER_HELLO, received[0]!);
+    const part = takeHandshakeMessage(received);
+    if (part) return { reply: parseServerHello(part.message), rest: part.rest };
 
-  const serverVersion = r.readUInt16();
-  const serverRandom = r.readBytes(32);
-  const sessionIdLen = r.readUInt8();
-  const sessionId = r.readBytes(sessionIdLen);
-  const cipherSuite = r.readUInt16();
-  r.readUInt8();
+    const record = await reader.read();
+    if (record.type === RecordType.CHANGE_CIPHER_SPEC) {
+      checkCompatibilityCCS(record, received);
+      continue;
+    }
+    if (record.type === RecordType.ALERT) {
+      const alertLevel = record.fragment[0];
+      const alertDesc = record.fragment[1];
+      throw new TLSError(`Server sent alert: level=${alertLevel} desc=${alertDesc}`, alertDesc);
+    }
+    if (record.type !== RecordType.HANDSHAKE) {
+      throw new TLSError("Expected Handshake record, got type " + record.type, AlertDescription.UNEXPECTED_MESSAGE);
+    }
+    received = Buffer.concat([received, record.fragment]);
+  }
+}
 
-  let keyShareGroup = 0;
-  let keySharePublicKey = Buffer.alloc(0);
-  let selectedVersion = serverVersion;
+/** Accept a ChangeCipherSpec that a TLS 1.3 server sends for old middleboxes. It must not split a handshake message (RFC 8446 section 5). */
+function checkCompatibilityCCS(record: TLSRecord, incomplete: Buffer): void {
+  if (incomplete.length > 0 || record.fragment.length !== 1 || record.fragment[0] !== 1) {
+    throw new TLSError("Invalid ChangeCipherSpec", AlertDescription.UNEXPECTED_MESSAGE);
+  }
+}
 
-  if (r.remaining > 0) {
-    const extLen = r.readUInt16();
-    const extEnd = r.position + extLen;
-
-    while (r.position < extEnd) {
-      const extType = r.readUInt16();
-      const extDataLen = r.readUInt16();
-      const extData = r.readBytes(extDataLen);
-
-      if (extType === 0x002b) {
-        selectedVersion = extData.readUInt16BE(0);
-      } else if (extType === 0x0033) {
-        const ksReader = new BufferReader(extData);
-        keyShareGroup = ksReader.readUInt16();
-        const keyLen = ksReader.readUInt16();
-        keySharePublicKey = Buffer.from(ksReader.readBytes(keyLen));
+function parseServerHello(message: Buffer): ServerReply {
+  const isRetry = message.subarray(6, 38).equals(HELLO_RETRY_RANDOM);
+  const name = isRetry ? "HelloRetryRequest" : "ServerHello";
+  return decodeMessage(name, () => {
+    const r = new BufferReader(message, 4);
+    const fields = { legacyVersion: r.readUInt16(), random: r.readBytes(32), sessionId: r.readVector8(), cipherSuite: r.readUInt16(), compressionMethod: r.readUInt8() };
+    const extensions: ServerReply["extensions"] = new Map();
+    if (r.remaining > 0) {
+      const length = r.readUInt16();
+      if (length !== r.remaining) throw new RangeError("Invalid length of the extensions");
+      while (r.remaining > 0) {
+        const type = r.readUInt16();
+        const offset = r.position + 2;
+        const data = r.readVector16();
+        if (extensions.has(type)) throw new TLSError(`Duplicate extension in ${name}: ${type}`, AlertDescription.ILLEGAL_PARAMETER);
+        extensions.set(type, { data, offset });
       }
     }
+    return { message, isRetry, ...fields, extensions };
+  });
+}
+
+/** Extensions that a server may use in the two forms of a TLS 1.3 ServerHello (RFC 8446 section 4.2). */
+const SERVER_HELLO_EXTENSIONS: readonly number[] = [ExtensionType.SUPPORTED_VERSIONS, ExtensionType.KEY_SHARE];
+const HELLO_RETRY_EXTENSIONS: readonly number[] = [...SERVER_HELLO_EXTENSIONS, ExtensionType.COOKIE, ExtensionType.ENCRYPTED_CLIENT_HELLO];
+
+/** Return the protocol version that the server selected. The version, cipher suite and extensions must fit the ClientHello. */
+function negotiateVersion(reply: ServerReply, clientHello: Buffer): number {
+  const name = reply.isRetry ? "HelloRetryRequest" : "ServerHello";
+  const illegal = (reason: string) => new TLSError(`Invalid ${name} selection: ${reason}`, AlertDescription.ILLEGAL_PARAMETER);
+  const offer = readClientOffer(clientHello);
+
+  const selected = reply.extensions.get(ExtensionType.SUPPORTED_VERSIONS)?.data;
+  if (!selected && reply.isRetry) throw new TLSError("Missing supported_versions in HelloRetryRequest", AlertDescription.MISSING_EXTENSION);
+  if (selected && selected.length !== 2) throw new TLSError(`Malformed ${name} message`, AlertDescription.DECODE_ERROR);
+  const version = selected ? selected.readUInt16BE(0) : reply.legacyVersion;
+
+  if (version !== ProtocolVersion.TLS_1_3 && offer.versions.includes(ProtocolVersion.TLS_1_3) && DOWNGRADE_MARKERS.some((marker) => reply.random.subarray(24).equals(marker))) {
+    throw new TLSError("TLS downgrade detected", AlertDescription.ILLEGAL_PARAMETER);
+  }
+  if (!offer.versions.includes(version) || version !== (selected ? ProtocolVersion.TLS_1_3 : ProtocolVersion.TLS_1_2)) {
+    throw selected ? illegal("version") : new TLSError(`Unsupported TLS version: 0x${version.toString(16)}`, AlertDescription.PROTOCOL_VERSION);
+  }
+  const isTLS13 = version === ProtocolVersion.TLS_1_3;
+  if (!offer.cipherSuites.includes(reply.cipherSuite) || TLS13_SUITES.has(reply.cipherSuite) !== isTLS13) throw illegal("cipher suite");
+  if (reply.compressionMethod !== 0) throw illegal("compression method");
+  if (isTLS13 && (reply.legacyVersion !== ProtocolVersion.TLS_1_2 || !reply.sessionId.equals(offer.sessionId))) throw illegal("session ID");
+
+  const allowed = reply.isRetry ? HELLO_RETRY_EXTENSIONS : isTLS13 ? SERVER_HELLO_EXTENSIONS : offer.extensionTypes;
+  for (const type of reply.extensions.keys()) {
+    const isRequested = offer.extensionTypes.includes(type) || (reply.isRetry && type === ExtensionType.COOKIE);
+    if (!isRequested) throw new TLSError(`Unsolicited extension in ${name}: ${type}`, AlertDescription.UNSUPPORTED_EXTENSION);
+    if (!allowed.includes(type)) throw illegal(`extension ${type}`);
+  }
+  return version;
+}
+
+/** Read what a HelloRetryRequest asks for. The client must have offered the group without a key share for it. */
+function readRetry(request: ServerReply, first: ClientHello): HelloRetry {
+  const share = request.extensions.get(ExtensionType.KEY_SHARE)?.data;
+  const cookie = request.extensions.get(ExtensionType.COOKIE)?.data;
+  const ech = request.extensions.get(ExtensionType.ENCRYPTED_CLIENT_HELLO)?.data;
+  const isCookieValid = !cookie || (cookie.length > 2 && cookie.readUInt16BE(0) === cookie.length - 2);
+  if ((share && share.length !== 2) || (ech && ech.length !== 8) || !isCookieValid) {
+    throw new TLSError("Malformed HelloRetryRequest message", AlertDescription.DECODE_ERROR);
   }
 
-  return {
-    serverRandom,
-    sessionId,
-    cipherSuite,
-    keyShareGroup,
-    keySharePublicKey,
-    selectedVersion,
-  };
+  const group = share?.readUInt16BE(0);
+  const canShare = group === undefined || (readOfferedValues(first.handshakeMessage, ExtensionType.SUPPORTED_GROUPS).includes(group) && !first.keyShares.some((entry) => entry.group === group) && generateKeyShare(group) !== null);
+  if (!canShare || (group === undefined && !cookie)) throw new TLSError("Invalid HelloRetryRequest selection", AlertDescription.ILLEGAL_PARAMETER);
+  return { group, cookie };
 }
 
-interface EncryptedExtensionsResult {
-  alpn: string | null;
-  alpsAccepted: boolean;
+function readServerShare(reply: ServerReply): { group: number; key: Buffer } {
+  const extension = reply.extensions.get(ExtensionType.KEY_SHARE);
+  if (!extension) throw new TLSError("Missing key_share in ServerHello", AlertDescription.MISSING_EXTENSION);
+  return decodeMessage("ServerHello", () => {
+    const r = new BufferReader(extension.data);
+    const share = { group: r.readUInt16(), key: r.readVector16() };
+    if (share.key.length === 0 || r.remaining > 0) throw new RangeError("Invalid key share");
+    return share;
+  });
 }
 
-function parseEncryptedExtensions(body: Buffer): EncryptedExtensionsResult {
-  const r = new BufferReader(body);
-  let alpn: string | null = null;
-  let alpsAccepted = false;
+/** Return the ClientHello that the transcript uses. The handshake goes on only if the server accepted ECH, so this is the inner one. */
+function answeredHello(hello: ClientHello): Buffer {
+  return hasInnerHello(hello) ? hello.innerHandshakeMessage : hello.handshakeMessage;
+}
 
-  if (r.remaining < 2) return { alpn: null, alpsAccepted: false };
-  const extLen = r.readUInt16();
-  const extEnd = r.position + extLen;
+/** Return the message that replaces the first ClientHello in the transcript after a retry (RFC 8446 section 4.4.1). */
+function messageHash(hash: HashAlgorithm, message: Buffer): Buffer {
+  const digest = createHash(hash).update(message).digest();
+  return Buffer.concat([Buffer.from([HandshakeType.MESSAGE_HASH, 0, 0, digest.length]), digest]);
+}
 
-  while (r.position < extEnd) {
-    const extType = r.readUInt16();
-    const extDataLen = r.readUInt16();
-    const extData = r.readBytes(extDataLen);
+/** The outer ClientHello has only the public name, so the connection must end before anything else is sent. */
+function rejectedECH(): TLSError {
+  return new TLSError("Server rejected ECH", AlertDescription.ECH_REQUIRED);
+}
 
-    if (extType === 0x0010) {
-      const alpnReader = new BufferReader(extData);
-      const listLen = alpnReader.readUInt16();
-      if (listLen > 0) {
-        const protoLen = alpnReader.readUInt8();
-        alpn = alpnReader.readBytes(protoLen).toString("ascii");
+/** Check that the server decrypted the inner ClientHello (RFC 9849 section 7.2). The confirmation is hashed as zeros. */
+function isECHConfirmed(hash: HashAlgorithm, innerRandom: Buffer, transcript: Buffer[], reply: ServerReply): boolean {
+  let offset = 30;
+  if (reply.isRetry) {
+    const extension = reply.extensions.get(ExtensionType.ENCRYPTED_CLIENT_HELLO);
+    if (!extension) return false;
+    offset = extension.offset;
+  }
+  const message = Buffer.from(reply.message);
+  const confirmation = Buffer.from(message.subarray(offset, offset + 8));
+  message.fill(0, offset, offset + 8);
+
+  const digest = createHash(hash);
+  for (const part of [...transcript, message]) digest.update(part);
+  const secret = hkdfExtract(hash, zeroKey(hash), innerRandom);
+  const label = reply.isRetry ? "hrr ech accept confirmation" : "ech accept confirmation";
+  return timingSafeEqual(confirmation, hkdfExpandLabel(hash, secret, label, digest.digest(), 8));
+}
+
+/** Return the first protocol of an ALPN extension, or `null` for an empty list. */
+function readAlpn(data: Buffer): string | null {
+  const list = new BufferReader(new BufferReader(data).readVector16());
+  return list.remaining > 0 ? list.readVector8().toString("ascii") : null;
+}
+
+/** Read the ALPN protocol from EncryptedExtensions, and check the ECH configurations that the server can send there. */
+function readEncryptedExtensions(body: Buffer, { clientHello, echAccepted }: ServerFlight): string | null {
+  return decodeMessage("EncryptedExtensions", () => {
+    let alpn: string | null = null;
+    const message = new BufferReader(body);
+    const extensions = new BufferReader(message.readVector16());
+    if (message.remaining > 0) throw new RangeError("Unexpected data after the extensions");
+    while (extensions.remaining > 0) {
+      const type = extensions.readUInt16();
+      const data = extensions.readVector16();
+      if (type === ExtensionType.APPLICATION_LAYER_PROTOCOL_NEGOTIATION) {
+        alpn = readAlpn(data);
+      } else if (type === ExtensionType.ENCRYPTED_CLIENT_HELLO) {
+        if (echAccepted || !readClientOffer(clientHello).extensionTypes.includes(type)) {
+          throw new TLSError("Unexpected ECH in EncryptedExtensions", AlertDescription.UNSUPPORTED_EXTENSION);
+        }
+        readECHConfigList(data);
       }
-    } else if (extType === ExtensionType.APPLICATION_SETTINGS || extType === ExtensionType.APPLICATION_SETTINGS_OLD) {
-      alpsAccepted = true;
     }
-  }
-
-  return { alpn, alpsAccepted };
+    return alpn;
+  });
 }
 
 function socketWrite(socket: net.Socket, data: Buffer): Promise<void> {
@@ -657,178 +533,102 @@ export class HandshakeRecordReader {
   }
 }
 
-function parseCertificateMessage(body: Buffer): Buffer[] {
-  const r = new BufferReader(body);
-  const certs: Buffer[] = [];
-
-  const ctxLen = r.readUInt8();
-  if (ctxLen > 0) r.readBytes(ctxLen);
-
-  const listLen = (r.readUInt8() << 16) | (r.readUInt8() << 8) | r.readUInt8();
-  const listEnd = r.position + listLen;
-
-  while (r.position < listEnd) {
-    const certLen = (r.readUInt8() << 16) | (r.readUInt8() << 8) | r.readUInt8();
-    const certData = Buffer.from(r.readBytes(certLen));
-    certs.push(certData);
-
-    if (r.remaining >= 2) {
-      const extLen = r.readUInt16();
-      if (extLen > 0) r.readBytes(extLen);
-    }
-  }
-
-  return certs;
+/** Split the first handshake message from a buffer. Returns `null` while the message is incomplete. */
+export function takeHandshakeMessage(data: Buffer): { message: Buffer; rest: Buffer } | null {
+  if (data.length < 4) return null;
+  const end = 4 + data.readUIntBE(1, 3);
+  return data.length < end ? null : { message: data.subarray(0, end), rest: data.subarray(end) };
 }
 
-/** Maximum certificate chain depth to prevent resource exhaustion attacks. */
-const MAX_CHAIN_DEPTH = 10;
+function handshakeMessageName(type: number): string {
+  const key = Object.entries(HandshakeType).find(([, value]) => value === type)?.[0];
+  return key ? key.toLowerCase().replace(/(?:^|_)(\w)/g, (_, letter: string) => letter.toUpperCase()) : `handshake type ${type}`;
+}
 
-function verifyCertificateChain(certs: Buffer[], hostname: string): void {
-  if (certs.length === 0) {
-    throw new TLSError("Server sent empty certificate chain");
-  }
+/** Build the error for a handshake message that is missing, repeated or out of order. */
+export function unexpectedMessage(expected: number, actual: number): TLSError {
+  return new TLSError(`Expected ${handshakeMessageName(expected)}, got ${handshakeMessageName(actual)}`, AlertDescription.UNEXPECTED_MESSAGE);
+}
 
-  if (certs.length > MAX_CHAIN_DEPTH) {
-    throw new TLSError(`Certificate chain too deep (${certs.length} > ${MAX_CHAIN_DEPTH})`, AlertDescription.BAD_CERTIFICATE);
-  }
+/** State of the encrypted messages that a TLS 1.3 server sends, from EncryptedExtensions to Finished. */
+export interface ServerFlight {
+  /** Type of the message that must come next. */
+  next: number;
+  /** Type of a message that may come once before the next one. */
+  optional: number | null;
+  /** The server sent a CertificateRequest, so the client must send a Certificate. */
+  isCertificateRequested?: boolean;
+  /** The server Finished was verified. */
+  finished: boolean;
+  /** ClientHello handshake message that the server answered. */
+  clientHello: Buffer;
+  /** The server accepted the encrypted inner ClientHello. */
+  echAccepted?: boolean;
+  /** Rules for the server certificate. */
+  policy: ServerCertificatePolicy;
+  /** Hash of all handshake messages so far. */
+  transcriptHash: Hash;
+  /** Hash algorithm of the cipher suite. */
+  hashAlgorithm: HashAlgorithm;
+  /** Server handshake traffic secret, for the Finished check. */
+  serverHandshakeSecret: Buffer;
+  /** Key of the accepted server certificate. */
+  serverPublicKey: KeyObject | null;
+  /** Negotiated ALPN protocol, or `null`. */
+  alpnProtocol: string | null;
+}
 
-  const x509Certs = certs.map((der) => new X509Certificate(der));
-  const leafCert = x509Certs[0]!;
+/**
+ * Check one complete message of the server flight and add it to the transcript.
+ *
+ * No PSK is offered, so the server must send a certificate and prove that it has the private key
+ * (RFC 8446 section 4.4). The `insecure` option does not change the required messages.
+ *
+ * @param {ServerFlight} flight - State of the flight. The function updates it.
+ * @param {Buffer} message - Complete handshake message with its header.
+ */
+export function processServerMessage(flight: ServerFlight, message: Buffer): void {
+  const type = message[0]!;
+  const body = message.subarray(4);
+  const isCompressed = type === HandshakeType.COMPRESSED_CERTIFICATE && flight.next === HandshakeType.CERTIFICATE;
 
-  if (!leafCert.checkHost(hostname)) {
-    throw new TLSError(`Certificate hostname mismatch: expected ${hostname}`, AlertDescription.BAD_CERTIFICATE);
-  }
-
-  const now = new Date();
-  if (now < new Date(leafCert.validFrom) || now > new Date(leafCert.validTo)) {
-    throw new TLSError("Certificate has expired or is not yet valid", AlertDescription.CERTIFICATE_EXPIRED);
-  }
-
-  const trustedRoots = rootCertificates.map((pem) => new X509Certificate(pem));
-
-  for (let i = 0; i < x509Certs.length - 1; i++) {
-    const cert = x509Certs[i]!;
-    const issuer = x509Certs[i + 1]!;
-    if (issuer.ca !== true) {
-      throw new TLSError("Certificate chain verification failed: issuer is not a CA", AlertDescription.BAD_CERTIFICATE);
+  if (type === flight.optional) {
+    flight.optional = null;
+    if (decodeMessage("CertificateRequest", () => new BufferReader(body).readVector8()).length > 0) throw new TLSError("Invalid context in CertificateRequest", AlertDescription.ILLEGAL_PARAMETER);
+    flight.isCertificateRequested = true;
+  } else if (type !== flight.next && !isCompressed) {
+    throw unexpectedMessage(flight.next, type);
+  } else if (type === HandshakeType.ENCRYPTED_EXTENSIONS) {
+    flight.alpnProtocol = readEncryptedExtensions(body, flight);
+    flight.next = HandshakeType.CERTIFICATE;
+    flight.optional = HandshakeType.CERTIFICATE_REQUEST;
+  } else if (type === HandshakeType.CERTIFICATE_VERIFY) {
+    verifyCertificateVerify(body, flight);
+    flight.next = HandshakeType.FINISHED;
+  } else if (type === HandshakeType.FINISHED) {
+    const expected = computeFinishedVerifyData(flight.hashAlgorithm, flight.serverHandshakeSecret, flight.transcriptHash.copy().digest());
+    if (body.length !== expected.length || !timingSafeEqual(body, expected)) {
+      throw new TLSError("Server Finished verify_data mismatch", AlertDescription.DECRYPT_ERROR);
     }
-    if (now < new Date(issuer.validFrom) || now > new Date(issuer.validTo)) {
-      throw new TLSError("Intermediate certificate has expired or is not yet valid", AlertDescription.CERTIFICATE_EXPIRED);
-    }
-    if (!cert.checkIssued(issuer)) {
-      throw new TLSError("Certificate chain verification failed: issuer mismatch", AlertDescription.UNKNOWN_CA);
-    }
+    flight.finished = true;
+  } else {
+    const certificate = isCompressed ? decompressCertificate(body, flight.clientHello) : body;
+    flight.serverPublicKey = authenticateServerCertificate(certificate, ProtocolVersion.TLS_1_3, flight.policy);
+    flight.next = HandshakeType.CERTIFICATE_VERIFY;
+    flight.optional = null;
   }
 
-  const topCert = x509Certs[x509Certs.length - 1]!;
-  const isTrusted = trustedRoots.some((root) => {
-    try {
-      return topCert.checkIssued(root) || topCert.fingerprint === root.fingerprint;
-    } catch {
-      return false;
-    }
+  flight.transcriptHash.update(message);
+}
+
+/** Check the signature over the messages before CertificateVerify (RFC 8446 section 4.4.3). */
+function verifyCertificateVerify(body: Buffer, { serverPublicKey, transcriptHash, clientHello }: ServerFlight): void {
+  const { scheme, signature } = decodeMessage("CertificateVerify", () => {
+    const r = new BufferReader(body);
+    const fields = { scheme: r.readUInt16(), signature: r.readVector16() };
+    if (r.remaining > 0) throw new RangeError("Unexpected data after the signature");
+    return fields;
   });
-
-  const leafTrusted = trustedRoots.some((root) => {
-    try {
-      return leafCert.fingerprint === root.fingerprint;
-    } catch {
-      return false;
-    }
-  });
-
-  if (!isTrusted && !leafTrusted) {
-    throw new TLSError("Certificate chain does not terminate at a trusted root CA", AlertDescription.UNKNOWN_CA);
-  }
-}
-
-function signatureAlgorithmForScheme(scheme: number): { algorithm: string; padding?: number; saltLength?: number; isEdDSA?: boolean } | null {
-  switch (scheme) {
-    case SignatureScheme.ECDSA_SECP256R1_SHA256:
-      return { algorithm: "SHA256" };
-    case SignatureScheme.ECDSA_SECP384R1_SHA384:
-      return { algorithm: "SHA384" };
-    case SignatureScheme.ECDSA_SECP521R1_SHA512:
-      return { algorithm: "SHA512" };
-    case SignatureScheme.RSA_PSS_RSAE_SHA256:
-    case SignatureScheme.RSA_PSS_PSS_SHA256:
-      return { algorithm: "SHA256", padding: 6, saltLength: 32 };
-    case SignatureScheme.RSA_PSS_RSAE_SHA384:
-    case SignatureScheme.RSA_PSS_PSS_SHA384:
-      return { algorithm: "SHA384", padding: 6, saltLength: 48 };
-    case SignatureScheme.RSA_PSS_RSAE_SHA512:
-    case SignatureScheme.RSA_PSS_PSS_SHA512:
-      return { algorithm: "SHA512", padding: 6, saltLength: 64 };
-    case SignatureScheme.RSA_PKCS1_SHA256:
-      return { algorithm: "SHA256" };
-    case SignatureScheme.RSA_PKCS1_SHA384:
-      return { algorithm: "SHA384" };
-    case SignatureScheme.RSA_PKCS1_SHA512:
-      return { algorithm: "SHA512" };
-    case SignatureScheme.ED25519:
-      return { algorithm: "ed25519", isEdDSA: true };
-    case SignatureScheme.ED448:
-      return { algorithm: "ed448", isEdDSA: true };
-    default:
-      return null;
-  }
-}
-
-function verifyCertificateVerifySignature(cvBody: Buffer, serverPublicKey: ReturnType<typeof createPublicKey>, transcriptHashBeforeCV: Buffer): void {
-  const r = new BufferReader(cvBody);
-  const scheme = r.readUInt16();
-  const sigLen = r.readUInt16();
-  const signature = Buffer.from(r.readBytes(sigLen));
-
-  const algInfo = signatureAlgorithmForScheme(scheme);
-  if (!algInfo) {
-    throw new TLSError(`Unsupported CertificateVerify signature scheme: 0x${scheme.toString(16)}`);
-  }
-
-  const prefix = Buffer.alloc(64, 0x20);
-  const contextString = Buffer.from("TLS 1.3, server CertificateVerify\x00");
-  const signedContent = Buffer.concat([prefix, contextString, transcriptHashBeforeCV]);
-
-  if (algInfo.isEdDSA) {
-    const ok = cryptoVerify(null, signedContent, serverPublicKey, signature);
-    if (!ok) {
-      throw new TLSError("CertificateVerify signature verification failed");
-    }
-    return;
-  }
-
-  const verifier = createVerify(algInfo.algorithm || "SHA256");
-  verifier.update(signedContent);
-
-  const verifyOptions: { key: KeyObject; padding?: number; saltLength?: number } = { key: serverPublicKey };
-  if (algInfo.padding !== undefined) {
-    verifyOptions.padding = algInfo.padding;
-    verifyOptions.saltLength = algInfo.saltLength;
-  }
-
-  if (!verifier.verify(verifyOptions, signature)) {
-    throw new TLSError("CertificateVerify signature verification failed");
-  }
-}
-
-function checkECHAcceptConfirmation(innerCHMsg: Buffer, shFragment: Buffer, shBody: Buffer): boolean {
-  if (shBody.length < 34) return false;
-
-  const serverRandom = shBody.subarray(2, 34);
-  const confirmation = serverRandom.subarray(24, 32);
-
-  const modifiedFragment = Buffer.from(shFragment);
-  modifiedFragment.fill(0, 30, 38);
-
-  const hash = createHash("sha256");
-  hash.update(innerCHMsg);
-  hash.update(modifiedFragment);
-  const transcriptHash = Buffer.from(hash.digest());
-
-  const earlySecret = hkdfExtract("sha256", Buffer.alloc(32), Buffer.alloc(32));
-
-  const expected = hkdfExpandLabel("sha256", earlySecret, "ech accept confirmation", transcriptHash, 8);
-
-  return timingSafeEqual(confirmation, expected);
+  const content = Buffer.concat([Buffer.alloc(64, 0x20), Buffer.from("TLS 1.3, server CertificateVerify\x00"), transcriptHash.copy().digest()]);
+  verifyServerProof({ message: "CertificateVerify", version: ProtocolVersion.TLS_1_3, scheme, signature, content, key: serverPublicKey!, clientHello });
 }

@@ -1,3 +1,5 @@
+import { isIP } from "node:net";
+
 /**
  * Resolve a relative URL against an optional base.
  *
@@ -52,6 +54,37 @@ export function originOf(url: string): string {
   const u = new URL(url);
   const port = u.port || (u.protocol === "https:" ? "443" : "80");
   return `${u.protocol}//${u.hostname}:${port}`;
+}
+
+/**
+ * Remove the brackets that an IPv6 address has in a URL.
+ *
+ * @param {string} hostname - Host name of a URL.
+ * @returns {string} Host name, or the bare address.
+ */
+export function bareHost(hostname: string): string {
+  return hostname.replace(/^\[(.*)\]$/, "$1");
+}
+
+/**
+ * Return the name that the certificate of a host must contain. It has no brackets and no dot at its end.
+ *
+ * @param {string} hostname - Host name of a URL.
+ * @returns {string} DNS name or IP address.
+ */
+export function certificateHost(hostname: string): string {
+  return bareHost(hostname).replace(/\.$/, "");
+}
+
+/**
+ * Return the name to send as TLS SNI. It carries only DNS names (RFC 6066 section 3).
+ *
+ * @param {string} hostname - Host name of a URL.
+ * @returns {string | undefined} DNS name, or `undefined` for an IP address.
+ */
+export function sniName(hostname: string): string | undefined {
+  const name = certificateHost(hostname);
+  return isIP(name) === 0 ? name : undefined;
 }
 
 /**

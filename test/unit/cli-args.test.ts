@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import { strict as assert } from "node:assert";
-import { parseArgs, type ParsedArgs } from "../../src/cli/args.js";
+import { parseArgs, type ParsedArgs, withDefaultScheme } from "../../src/cli/args.js";
 
 const URL_ = "http://127.0.0.1/";
 const parse = (...args: string[]) => parseArgs(["node", "nlcurl", ...args]);
@@ -66,4 +66,13 @@ describe("CLI flags that are refused", () => {
     assert.throws(() => parse(URL_, "-X"), { message });
     assert.throws(() => parse(URL_, "-kX"), { message });
   });
+});
+
+describe("withDefaultScheme", () => {
+  for (const url of ["host.test", "host.test/path?a=b:c", "host.test:8080", "localhost:8080/path", "127.0.0.1:80?q", "[::1]:8080/", "[::1]"]) {
+    it(`puts https:// before ${url}`, () => assert.equal(withDefaultScheme(url), `https://${url}`));
+  }
+  for (const url of ["http://host.test/", "HTTP://host.test/", "HTTPS://host.test/", "ftp://host.test/", "FTP://host.test/", "file:///a", "mailto:a@host.test", "f\ttp://host.test/", "1ftp://host.test/"]) {
+    it(`does not change ${JSON.stringify(url)}`, () => assert.equal(withDefaultScheme(url), url));
+  }
 });

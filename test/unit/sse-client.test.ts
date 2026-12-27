@@ -1,6 +1,7 @@
 import { describe, it } from "node:test";
 import { strict as assert } from "node:assert";
 import { once } from "node:events";
+import { PassThrough } from "node:stream";
 import { SSEClient, type SSEClientOptions, type SSEFetchResult } from "../../src/sse/client.js";
 
 async function firstEventData(chunks: Buffer[]): Promise<string> {
@@ -71,6 +72,26 @@ describe("SSEClient without an error listener", () => {
       await new Promise((resolve) => setImmediate(resolve));
       client.close();
       assert.ok(mock.calls.some((call) => call.arguments[0] === "error"));
+    });
+  }
+});
+
+describe("SSEClient that is closed while it connects", () => {
+  for (const status of [200, 500]) {
+    it(`stays closed and releases a late response with status ${status}`, { timeout: 2000 }, async (t) => {
+      const response = Promise.withResolvers<SSEFetchResult>();
+      const body = new PassThrough();
+      let visits = 0;
+      const client = new SSEClient("http://localhost/", { retryMs: 1, fetch: () => (visits++, response.promise) });
+      t.after(() => client.close());
+      const events: string[] = [];
+      for (const name of ["open", "close", "error", "event"] as const) client.on(name, () => events.push(name));
+      assert.equal(client.state, "connecting");
+      client.close();
+      body.write("data: late\n\n");
+      response.resolve({ status, headers: {}, body });
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.deepEqual([events, client.state, body.destroyed, visits], [["close"], "closed", true, 1]);
     });
   }
 });

@@ -6,6 +6,7 @@
 import { describe, it } from "node:test";
 import { strict as assert } from "node:assert";
 import { CacheStore, parseCacheControl } from "../../src/cache/store.js";
+import type { NLcURLRequest } from "../../src/core/request.js";
 import { NLcURLResponse } from "../../src/core/response.js";
 
 describe("parseCacheControl", () => {
@@ -178,6 +179,71 @@ describe("CacheStore", () => {
       assert.equal(cached.text(), "cached body");
       assert.equal(cached.timings.total, 0);
       assert.ok(cached.headers["age"] !== undefined);
+    });
+  });
+
+  /** Create a response that stays fresh for a minute. */
+  const fresh = (body: string) => new NLcURLResponse({ status: 200, statusText: "OK", headers: { "cache-control": "max-age=60" }, rawBody: Buffer.from(body), httpVersion: "HTTP/1.1", url: "https://example.com/", redirectCount: 0, timings: { dns: 0, connect: 0, tls: 0, firstByte: 0, total: 0 }, request: { url: "https://example.com/", method: "GET", headers: {} } });
+
+  describe("identity of a request that is given directly", () => {
+    const a: NLcURLRequest = { url: "https://example.com/", headers: { Host: "a.test", Authorization: "Bearer a", "Proxy-Authorization": "Basic a" } };
+    const bodyFor = (store: CacheStore, req: NLcURLRequest) => [store.lookup(req).entry, store.evaluate(req).serveCached].map((entry) => entry?.body.toString());
+
+    for (const name of ["Host", "Authorization", "Proxy-Authorization"]) {
+      it(`ignores the letter case of the name ${name}`, () => {
+        const store = new CacheStore();
+        store.store(a, fresh("of a"));
+        const { [name]: value, ...others } = a.headers!;
+        const renamed = { ...a, headers: { ...others, [name.toUpperCase()]: value! } };
+        assert.deepEqual(bodyFor(store, renamed), ["of a", "of a"]);
+        store.store(renamed, fresh("newer"));
+        assert.deepEqual([bodyFor(store, a), store.size], [["newer", "newer"], 1]);
+      });
+    }
+
+    const basic: NLcURLRequest = { url: a.url, auth: { type: "basic", username: "u", password: "a" } };
+    const bearer: NLcURLRequest = { url: a.url, auth: { type: "bearer", token: "a" } };
+    const differences: Array<[string, NLcURLRequest, NLcURLRequest]> = [
+      ["Host value", a, { ...a, headers: { ...a.headers, Host: "b.test" } }],
+      ["Authorization value", a, { ...a, headers: { ...a.headers, Authorization: "Bearer b" } }],
+      ["Proxy-Authorization value", a, { ...a, headers: { ...a.headers, "Proxy-Authorization": "Basic b" } }],
+      ["configured Basic password", basic, { ...basic, auth: { ...basic.auth!, password: "b" } }],
+      ["configured Bearer token", bearer, { ...bearer, auth: { ...bearer.auth!, token: "b" } }],
+    ];
+    for (const [name, first, second] of differences) {
+      it(`separates requests with another ${name}`, () => {
+        const store = new CacheStore();
+        store.store(first, fresh("of a"));
+        assert.deepEqual(bodyFor(store, second), [undefined, undefined]);
+        store.store(second, fresh("of b"));
+        assert.deepEqual(
+          [bodyFor(store, first), bodyFor(store, second)],
+          [
+            ["of a", "of a"],
+            ["of b", "of b"],
+          ],
+        );
+      });
+    }
+
+    it("stores and serves a relative URL without a base, only for the same options", () => {
+      const store = new CacheStore();
+      for (const url of ["/item?a=1", "item"]) {
+        store.store({ url }, fresh(`of ${url}`));
+        assert.deepEqual(bodyFor(store, { url }), [`of ${url}`, `of ${url}`]);
+        assert.deepEqual(bodyFor(store, { url, insecure: true }), [undefined, undefined]);
+        assert.deepEqual(bodyFor(store, { url, baseURL: "https://example.com/" }), [undefined, undefined]);
+      }
+    });
+
+    it("resolves a relative URL, and keeps its entries when the URL of a new one is invalid", () => {
+      const store = new CacheStore({ maxEntries: 1 });
+      const relative: NLcURLRequest = { url: "item?a=1", baseURL: "https://example.com/dir/" };
+      store.store(relative, fresh("original"));
+      assert.deepEqual(bodyFor(store, { url: "https://example.com/dir/item?a=1" }), ["original", "original"]);
+      assert.throws(() => store.store({ url: "http://[" }, fresh("replacement")), { name: "NLcURLError", code: "ERR_VALIDATION" });
+      assert.deepEqual(bodyFor(store, relative), ["original", "original"]);
+      assert.deepEqual([store.size, store.totalSize], [1, 8]);
     });
   });
 

@@ -1,3 +1,4 @@
+import { X509Certificate } from "node:crypto";
 import * as tls from "node:tls";
 import { Duplex } from "node:stream";
 import type { ITLSEngine, TLSConnectOptions, TLSConnectionInfo, TLSSocket } from "./types.js";
@@ -7,6 +8,8 @@ import { TLSError } from "../core/errors.js";
 import { TLSSessionCache } from "./session-cache.js";
 import { verifyPinnedPublicKey } from "./pin-verification.js";
 import { getKeylogFile, writeKeylogLine } from "./keylog.js";
+import { hashKey, profileKeyPart, tlsKeyParts } from "../utils/connection-key.js";
+import { bareHost, certificateHost, sniName } from "../utils/url.js";
 
 const CIPHER_NAME: ReadonlyMap<number, string> = new Map([
   [CipherSuite.TLS_AES_128_GCM_SHA256, "TLS_AES_128_GCM_SHA256"],
@@ -87,6 +90,34 @@ function buildSigalgs(algs: number[]): string {
     .join(":");
 }
 
+/** Return the key of a session ticket. A ticket is only offered to the same server with the same security and identity options. */
+function ticketKey(options: TLSConnectOptions, serverName: string, profile: BrowserProfile | undefined): string {
+  return `node:${hashKey([options.transportKey, options.host, options.port, serverName, options.family, options.alpnProtocols, profileKeyPart(profile), options.insecure ?? false, ...tlsKeyParts(options)])}`;
+}
+
+/**
+ * Check the pins of a connection. For a resumed session, also check the host name, because Node.js does not.
+ *
+ * @param {tls.TLSSocket} socket - Socket after its handshake.
+ * @param {Buffer | undefined} leaf - Leaf certificate of the server in DER format.
+ * @param {TLSConnectOptions} options - Options of the connection.
+ * @param {string} serverName - Name or address that the certificate must contain.
+ * @throws {TLSError} If a check fails or the certificate is missing.
+ */
+function verifyPeer(socket: tls.TLSSocket, leaf: Buffer | undefined, options: TLSConnectOptions, serverName: string): void {
+  const checkIdentity = !options.insecure && socket.isSessionReused();
+  const checkPins = options.pinnedPublicKey !== undefined && options.pinnedPublicKey.length > 0;
+  if (!checkIdentity && !checkPins) return;
+  if (!leaf) throw new TLSError("TLS peer certificate unavailable for verification");
+
+  if (checkIdentity) {
+    if (!socket.authorized) throw new TLSError(String(socket.authorizationError ?? "TLS peer certificate is not trusted"));
+    const mismatch = tls.checkServerIdentity(serverName, new X509Certificate(leaf).toLegacyObject());
+    if (mismatch) throw new TLSError(mismatch.message);
+  }
+  if (checkPins) verifyPinnedPublicKey(leaf, options.pinnedPublicKey!);
+}
+
 /** TLS engine backed by Node.js native `tls` module. */
 export class NodeTLSEngine implements ITLSEngine {
   private readonly sessionCache: TLSSessionCache;
@@ -114,10 +145,12 @@ export class NodeTLSEngine implements ITLSEngine {
    */
   async connect(options: TLSConnectOptions, profile?: BrowserProfile): Promise<TLSSocket> {
     return new Promise<TLSSocket>((resolve, reject) => {
+      const serverName = certificateHost(options.servername ?? options.host);
       const tlsOpts: tls.ConnectionOptions = {
-        host: options.host,
+        host: bareHost(options.host),
         port: options.port,
-        servername: options.servername ?? options.host,
+        servername: sniName(serverName),
+        checkServerIdentity: (_host, peer) => tls.checkServerIdentity(serverName, peer),
         rejectUnauthorized: !options.insecure,
         ALPNProtocols: options.alpnProtocols,
         minVersion: "TLSv1.2",
@@ -145,12 +178,8 @@ export class NodeTLSEngine implements ITLSEngine {
         tlsOpts.ca = options.ca;
       }
 
-      if ((options as TLSConnectOptions & { crl?: string | Buffer | Array<string | Buffer> }).crl) {
-        tlsOpts.crl = (options as TLSConnectOptions & { crl?: string | Buffer | Array<string | Buffer> }).crl;
-      }
-
-      if (options.echConfigList) {
-        (tlsOpts as Record<string, unknown>)["encryptedClientHello"] = options.echConfigList;
+      if (options.crl) {
+        tlsOpts.crl = options.crl;
       }
 
       if (profile) {
@@ -170,15 +199,21 @@ export class NodeTLSEngine implements ITLSEngine {
         (tlsOpts as Record<string, unknown>)["enableTrace"] = false;
       }
 
-      const origin = `${options.servername ?? options.host}:${options.port}`;
-      const cached = this.sessionCache.get(origin);
-      if (cached) {
+      const key = ticketKey(options, serverName, profile);
+      const cached = this.sessionCache.get(key);
+      if (cached?.peerCertificate) {
         tlsOpts.session = cached.ticket;
       }
 
       const timeoutMs = options.timeout ?? 30_000;
 
-      const socket = tls.connect(tlsOpts);
+      let socket: tls.TLSSocket;
+      try {
+        socket = tls.connect(tlsOpts);
+      } catch (err) {
+        options.socket?.destroy();
+        throw err;
+      }
 
       if (getKeylogFile()) {
         socket.on("keylog", (line: Buffer) => {
@@ -193,21 +228,22 @@ export class NodeTLSEngine implements ITLSEngine {
         timer = setTimeout(() => {
           if (!settled) {
             settled = true;
+            options.signal?.removeEventListener("abort", onAbort);
             socket.destroy();
             reject(new TLSError("TLS handshake timed out"));
           }
         }, timeoutMs);
       }
 
+      const onAbort = () => {
+        if (!settled) {
+          settled = true;
+          if (timer) clearTimeout(timer);
+          socket.destroy();
+          reject(new TLSError("TLS connection aborted"));
+        }
+      };
       if (options.signal) {
-        const onAbort = () => {
-          if (!settled) {
-            settled = true;
-            if (timer) clearTimeout(timer);
-            socket.destroy();
-            reject(new TLSError("TLS connection aborted"));
-          }
-        };
         if (options.signal.aborted) {
           onAbort();
           return;
@@ -219,18 +255,16 @@ export class NodeTLSEngine implements ITLSEngine {
         if (settled) return;
         settled = true;
         if (timer) clearTimeout(timer);
+        options.signal?.removeEventListener("abort", onAbort);
 
-        if (options.pinnedPublicKey) {
-          try {
-            const peerCert = socket.getPeerCertificate(true);
-            if (peerCert && peerCert.raw) {
-              verifyPinnedPublicKey(peerCert.raw, options.pinnedPublicKey);
-            }
-          } catch (err) {
-            socket.destroy();
-            reject(err instanceof Error ? err : new TLSError(String(err)));
-            return;
-          }
+        const leaf: Buffer | undefined = socket.getPeerCertificate()?.raw ?? (socket.isSessionReused() ? cached?.peerCertificate : undefined);
+        try {
+          verifyPeer(socket, leaf, options, serverName);
+        } catch (err) {
+          this.sessionCache.delete(key);
+          socket.destroy();
+          reject(err instanceof TLSError ? err : new TLSError(err instanceof Error ? err.message : String(err)));
+          return;
         }
 
         const cipher = socket.getCipher();
@@ -244,7 +278,7 @@ export class NodeTLSEngine implements ITLSEngine {
         };
 
         socket.on("session", (session: Buffer) => {
-          this.sessionCache.set(origin, session, undefined, socket.alpnProtocol || undefined);
+          this.sessionCache.set(key, session, undefined, socket.alpnProtocol || undefined, leaf);
         });
 
         const tlsSocket: TLSSocket = Object.assign(socket as unknown as Duplex, {
@@ -276,6 +310,7 @@ export class NodeTLSEngine implements ITLSEngine {
         if (settled) return;
         settled = true;
         if (timer) clearTimeout(timer);
+        options.signal?.removeEventListener("abort", onAbort);
         const e = err as NodeJS.ErrnoException & { reason?: string };
         const message = err.message || [e.code, e.reason].filter(Boolean).join(": ") || "TLS handshake failed";
         const alertCode = message.includes(`SSL alert number ${AlertDescription.NO_APPLICATION_PROTOCOL}`) ? AlertDescription.NO_APPLICATION_PROTOCOL : undefined;

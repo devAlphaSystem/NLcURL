@@ -4,6 +4,7 @@
  * https://html.spec.whatwg.org/multipage/server-sent-events.html
  */
 import { EventEmitter } from "node:events";
+import type { Readable } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
 import type { ServerSentEvent } from "../core/request.js";
 import { SSEParser } from "./parser.js";
@@ -54,6 +55,7 @@ export class SSEClient extends EventEmitter {
   private fetchFn: SSEClientOptions["fetch"];
   private aborted = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private body: SSEFetchResult["body"] | null = null;
 
   constructor(url: string, options: SSEClientOptions) {
     super();
@@ -69,11 +71,17 @@ export class SSEClient extends EventEmitter {
   close(): void {
     this.aborted = true;
     this.state = "closed";
+    this.destroyBody();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
     this.emit("close");
+  }
+
+  /** Close the connection of the current response, if its body is a stream. */
+  private destroyBody(): void {
+    (this.body as Partial<Readable> | null)?.destroy?.();
   }
 
   private async connect(): Promise<void> {
@@ -91,8 +99,14 @@ export class SSEClient extends EventEmitter {
 
     try {
       const result = await this.fetchFn(this.url, reqHeaders);
+      this.body = result.body;
+      if (this.aborted) {
+        this.destroyBody();
+        return;
+      }
 
       if (result.status !== 200) {
+        this.destroyBody();
         const err = new Error(`SSE connection failed with status ${result.status}`);
         this.emit("error", err);
         if (result.status >= 400 && result.status < 500 && result.status !== 408 && result.status !== 429) {

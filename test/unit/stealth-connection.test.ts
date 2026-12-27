@@ -1,7 +1,7 @@
 /**
  * Unit tests for src/tls/stealth/engine.ts
  * A stealth connection that ends or fails after the handshake, on TLS 1.2 and 1.3.
- * Also record sizes, the limits of the handshake, and the protocols that it offers.
+ * Also record sizes, the limits of the handshake, options that it refuses, and the protocols that it offers.
  */
 import { describe, it, type TestContext } from "node:test";
 import { strict as assert } from "node:assert";
@@ -27,8 +27,8 @@ async function listen(t: TestContext, server: net.Server): Promise<number> {
   return (server.address() as net.AddressInfo).port;
 }
 
-function startServer(t: TestContext, version: tls.SecureVersion, onConnection: (peer: tls.TLSSocket) => void = () => {}): Promise<number> {
-  const server = tls.createServer({ ...cert, minVersion: version, maxVersion: version, ecdhCurve: version === "TLSv1.2" ? "prime256v1" : "X25519" }, (peer) => {
+function startServer(t: TestContext, version: tls.SecureVersion, onConnection: (peer: tls.TLSSocket) => void = () => {}, options: tls.TlsOptions = {}): Promise<number> {
+  const server = tls.createServer({ ...cert, ...options, minVersion: version, maxVersion: version, ecdhCurve: version === "TLSv1.2" ? "prime256v1" : "X25519" }, (peer) => {
     peer.on("error", () => {});
     onConnection(peer);
   });
@@ -62,6 +62,14 @@ for (const [version, flights] of [
       stream.resume();
       await once(stream, "close");
       assert.equal(stream.errored, null);
+    });
+
+    it("works when the server asks for a client certificate but does not require one", { timeout: 2000 }, async (t) => {
+      const port = await startServer(t, version, (peer) => peer.end(JSON.stringify(peer.getPeerCertificate())), { requestCert: true, rejectUnauthorized: false });
+      const { stream } = await connect(t, port);
+      const chunks: Buffer[] = [];
+      for await (const chunk of stream) chunks.push(chunk as Buffer);
+      assert.equal(Buffer.concat(chunks).toString(), "{}");
     });
 
     it("splits writes into records and delivers every size", { timeout: 2000 }, async (t) => {
@@ -154,6 +162,23 @@ describe("stealth handshake with a silent server", () => {
     controller.abort();
     await assert.rejects(handshake, { name: "TLSError", message: "TLS connection aborted" });
     await closed;
+  });
+});
+
+describe("stealth connection with a certificate revocation list", () => {
+  it("is refused before the ClientHello, and closes the socket", { timeout: 2000 }, async (t) => {
+    const server = net.createServer();
+    const accepted = once(server, "connection");
+    const port = await listen(t, server);
+    const socket = net.connect(port, "127.0.0.1");
+    await once(socket, "connect");
+    const [peer] = (await accepted) as [net.Socket];
+    let received = 0;
+    peer.on("data", (chunk: Buffer) => (received += chunk.length));
+    const closed = once(peer, "close");
+    await assert.rejects(new StealthTLSEngine().connect({ host: "127.0.0.1", port, socket, insecure: true, crl: "list" }), { name: "NLcURLError", code: "ERR_VALIDATION", message: "Stealth TLS does not support certificate revocation lists" });
+    await closed;
+    assert.equal(received, 0);
   });
 });
 

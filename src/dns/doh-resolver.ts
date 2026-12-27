@@ -5,6 +5,7 @@ import { buildDNSQuery, parseDNSResponse } from "./codec.js";
 import type { DoHConfig, DNSRecord } from "./types.js";
 import { RTYPE } from "./types.js";
 import { DNSCache } from "./cache.js";
+import { sniName } from "../utils/url.js";
 
 const DOH_CONTENT_TYPE = "application/dns-message";
 const DEFAULT_TIMEOUT = 5000;
@@ -131,7 +132,7 @@ export class DoHResolver {
         ? {
             ...options,
             rejectUnauthorized: true,
-            servername: this.serverUrl.hostname,
+            servername: sniName(this.serverUrl.hostname),
           }
         : options;
 

@@ -7,6 +7,8 @@ export interface Cookie {
   name: string;
   value: string;
   domain: string;
+  /** Whether only the exact host in `domain` gets the cookie, because its server set no `Domain`. */
+  hostOnly: boolean;
   path: string;
   expires?: Date;
   maxAge?: number;
@@ -64,6 +66,7 @@ export function parseSetCookie(header: string, requestUrl: URL): Cookie | null {
     name,
     value,
     domain: requestUrl.hostname,
+    hostOnly: true,
     path: defaultPath(requestUrl.pathname),
     secure: false,
     httpOnly: false,
@@ -85,6 +88,7 @@ export function parseSetCookie(header: string, requestUrl: URL): Cookie | null {
         if (looksLikeIP(d) || looksLikeIP(host)) {
           if (d !== host) return null;
           cookie.domain = d;
+          cookie.hostOnly = false;
           break;
         }
         if (d !== host && !host.endsWith("." + d)) {
@@ -94,6 +98,7 @@ export function parseSetCookie(header: string, requestUrl: URL): Cookie | null {
           return null;
         }
         cookie.domain = d;
+        cookie.hostOnly = false;
         break;
       }
       case "path":
@@ -142,7 +147,7 @@ export function parseSetCookie(header: string, requestUrl: URL): Cookie | null {
 
   if (cookie.name.startsWith("__Host-")) {
     if (!cookie.secure) return null;
-    if (cookie.domain !== requestUrl.hostname.toLowerCase()) return null;
+    if (!cookie.hostOnly) return null;
     if (cookie.path !== "/") return null;
   }
 

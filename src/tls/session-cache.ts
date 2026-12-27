@@ -6,6 +6,8 @@ export interface SessionTicketEntry {
   expiresAt: number;
   /** ALPN protocol negotiated during the original handshake. */
   alpn?: string;
+  /** Leaf certificate of the server in DER format. A resumed handshake may not send it again. */
+  peerCertificate?: Buffer;
 }
 
 const DEFAULT_MAX_ENTRIES = 256;
@@ -42,8 +44,9 @@ export class TLSSessionCache {
    * @param {Buffer} ticket - Serialized session ticket.
    * @param {number} [lifetimeMs] - Optional custom lifetime in milliseconds.
    * @param {string} [alpn] - Negotiated ALPN protocol.
+   * @param {Buffer} [peerCertificate] - Leaf certificate of the server in DER format.
    */
-  set(origin: string, ticket: Buffer, lifetimeMs?: number, alpn?: string): void {
+  set(origin: string, ticket: Buffer, lifetimeMs?: number, alpn?: string, peerCertificate?: Buffer): void {
     if (this.entries.size >= this.maxEntries) {
       const oldest = this.entries.keys().next().value;
       if (oldest !== undefined) this.entries.delete(oldest);
@@ -54,6 +57,7 @@ export class TLSSessionCache {
       ticket,
       expiresAt: Date.now() + (lifetimeMs ?? this.defaultLifetimeMs),
       alpn,
+      peerCertificate,
     });
   }
 

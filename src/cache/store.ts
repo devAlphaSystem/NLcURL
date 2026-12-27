@@ -3,6 +3,9 @@ import type { CacheConfig, CacheDirectives, CacheEntry, CacheLookupResult, Cache
 import type { NLcURLRequest } from "../core/request.js";
 import { NLcURLResponse } from "../core/response.js";
 import { createBodyStream } from "../http/body-stream.js";
+import { normalizeHeaders, validateUrl } from "../core/validation.js";
+import { cacheIdentity } from "../utils/connection-key.js";
+import { resolveURL } from "../utils/url.js";
 
 const DEFAULT_MAX_ENTRIES = 1000;
 const DEFAULT_MAX_SIZE = 50 * 1024 * 1024;
@@ -13,6 +16,20 @@ const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS", "QUERY"]);
 
 const CACHEABLE_STATUS = new Set([200, 203, 204, 206, 300, 301, 308, 404, 405, 410, 414, 501]);
 
+/** An entry with the key of the security, route and identity options that its response came with. */
+type StoredEntry = CacheEntry & { identity: string };
+
+/**
+ * Copy a request with its absolute URL and with header names in lower case. An absolute URL stays as it is.
+ * A relative URL without a base is allowed. It is then only the name of its entries.
+ */
+function prepareRequest(req: NLcURLRequest): NLcURLRequest {
+  const url = URL.canParse(req.url) ? req.url : resolveURL(req.baseURL, req.url);
+  const isRelative = typeof url === "string" && !URL.canParse(url) && URL.canParse(url, "http://localhost/");
+  if (!isRelative) validateUrl(url);
+  return { ...req, url, headers: normalizeHeaders(req.headers) };
+}
+
 /**
  * In-memory HTTP response cache implementing RFC 9111 semantics with LRU eviction,
  * Vary-based multi-variant matching, conditional revalidation, Age header,
@@ -21,7 +38,7 @@ const CACHEABLE_STATUS = new Set([200, 203, 204, 206, 300, 301, 308, 404, 405, 4
  * @class
  */
 export class CacheStore {
-  private readonly variants = new Map<string, CacheEntry[]>();
+  private readonly variants = new Map<string, StoredEntry[]>();
   private readonly maxEntries: number;
   private readonly maxSize: number;
   private currentSize = 0;
@@ -54,11 +71,17 @@ export class CacheStore {
   /**
    * Looks up a request in the cache and evaluates freshness.
    * Supports multiple Vary variants per URL (RFC 9111 §4.1).
+   * An entry matches only a request with the same security, route and identity options.
    *
    * @param {NLcURLRequest} req - The request to look up.
    * @returns {CacheLookupResult} Freshness status and the matched entry, if any.
+   * @throws {NLcURLError} If the URL or a header is invalid.
    */
   lookup(req: NLcURLRequest): CacheLookupResult {
+    return this.lookupPrepared(prepareRequest(req));
+  }
+
+  private lookupPrepared(req: NLcURLRequest): CacheLookupResult {
     const method = (req.method ?? "GET").toUpperCase();
     if (!CACHEABLE_METHODS.has(method)) {
       return { fresh: false, staleWhileRevalidate: false };
@@ -76,7 +99,8 @@ export class CacheStore {
       return { fresh: false, staleWhileRevalidate: false };
     }
 
-    const entry = entries.find((e) => this.varyMatches(e, req));
+    const identity = cacheIdentity(req);
+    const entry = entries.find((e) => e.identity === identity && this.varyMatches(e, req));
     if (!entry) {
       return { fresh: false, staleWhileRevalidate: false };
     }
@@ -131,6 +155,7 @@ export class CacheStore {
    * @param {NLcURLRequest} req - The incoming request.
    * @param {CacheMode} [modeOverride] - Overrides the store's default cache mode.
    * @returns {Object} Evaluation decision with conditional headers and matched entry.
+   * @throws {NLcURLError} If the URL or a header is invalid.
    */
   evaluate(
     req: NLcURLRequest,
@@ -142,12 +167,13 @@ export class CacheStore {
     serveCached?: CacheEntry;
   } {
     const mode = modeOverride ?? this.mode;
+    const prepared = prepareRequest(req);
 
-    if (mode === "no-store" || parseCacheControl(req.headers?.["cache-control"] ?? "").noStore) {
+    if (mode === "no-store" || parseCacheControl(prepared.headers?.["cache-control"] ?? "").noStore) {
       return { shouldStore: false };
     }
 
-    const result = this.lookup(req);
+    const result = this.lookupPrepared(prepared);
 
     if (mode === "force-cache" && result.entry) {
       return { serveCached: result.entry, shouldStore: false };
@@ -187,10 +213,11 @@ export class CacheStore {
 
   /**
    * Stores a response in the cache, subject to cacheability rules.
-   * Multiple Vary variants may be stored per URL (RFC 9111 §4.1).
+   * Multiple Vary variants may be stored per URL (RFC 9111 §4.1), each for one set of security, route and identity options.
    *
    * @param {NLcURLRequest} req - The originating request.
    * @param {NLcURLResponse} response - The response to cache.
+   * @throws {NLcURLError} If the URL or a header of the request is invalid. The cache does not change.
    */
   store(req: NLcURLRequest, response: NLcURLResponse): void {
     const method = (req.method ?? "GET").toUpperCase();
@@ -206,14 +233,16 @@ export class CacheStore {
 
     if (response.status === 206 || response.status === 304) return;
 
-    const key = CacheStore.cacheKey(method, req.url);
+    const prepared = prepareRequest(req);
+    const key = CacheStore.cacheKey(method, prepared.url);
+    const identity = cacheIdentity(prepared);
     const varyFields = parseVary(response.headers["vary"] ?? "");
 
     if (varyFields.includes("*")) return;
 
     const varyHeaders: Record<string, string> = {};
     for (const field of varyFields) {
-      varyHeaders[field] = req.headers?.[field] ?? "";
+      varyHeaders[field] = prepared.headers?.[field] ?? "";
     }
 
     const bodySize = response.rawBody.length;
@@ -226,7 +255,7 @@ export class CacheStore {
       this.variants.set(key, entries);
     }
 
-    const existingIdx = entries.findIndex((e) => this.varyMatchesEntry(e, varyFields, varyHeaders));
+    const existingIdx = entries.findIndex((e) => e.identity === identity && this.varyMatchesEntry(e, varyFields, varyHeaders));
     if (existingIdx !== -1) {
       const existing = entries[existingIdx]!;
       this.currentSize -= existing.bodySize;
@@ -243,8 +272,9 @@ export class CacheStore {
     const apparentAge = Math.max(0, (now - (Number.isNaN(responseDate) ? now : responseDate)) / 1000);
     const correctedAgeValue = Math.max(apparentAge, Number.isFinite(ageValue) ? ageValue : 0);
 
-    const entry: CacheEntry = {
+    const entry: StoredEntry = {
       key,
+      identity,
       status: response.status,
       statusText: response.statusText,
       headers: { ...response.headers },

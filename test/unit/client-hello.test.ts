@@ -255,6 +255,13 @@ describe("buildClientHello structure", () => {
   });
 });
 
+describe("ClientHello server name", () => {
+  it("is sent for a host name but not for an IP address", () => {
+    const names = (host: string) => parseExtensionTypes(buildClientHello(minimalProfile(), host).handshakeMessage).filter((type) => type === ExtensionType.SERVER_NAME).length;
+    assert.deepEqual(["example.com", "192.0.2.1", "[2001:db8::1]"].map(names), [1, 0, 0]);
+  });
+});
+
 describe("ClientHello GREASE", () => {
   it("injects GREASE cipher suite as first entry when grease=true", () => {
     const profile = minimalProfile({ grease: true });

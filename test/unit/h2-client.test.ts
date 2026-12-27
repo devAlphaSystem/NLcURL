@@ -112,6 +112,23 @@ describe("HTTP/2 request bodies", () => {
   }
 });
 
+describe("HTTP/2 request headers", () => {
+  for (const send of ["request", "streamRequest"] as const) {
+    it(`refuses a value above U+00FF and opens no stream (${send})`, { timeout: 2000 }, async (t) => {
+      const paths: unknown[] = [];
+      const { client, url } = await connect(t, (stream, headers) => {
+        paths.push(headers[":path"]);
+        stream.respond({ ":status": 200 });
+        stream.end();
+      });
+      await assert.rejects(client[send]({ url: `${url}bad`, headers: { "x-v": "a\u010D\u010Ax-injected: 1" } }), { code: "ERR_VALIDATION", message: 'HTTP header "x-v" contains characters outside Latin-1' });
+      assert.equal(client.hasOpenStreams, false);
+      await client.request({ url: `${url}good`, headers: { "x-v": "a\u00FF" } });
+      assert.deepEqual(paths, ["/good"]);
+    });
+  }
+});
+
 describe("HTTP/2 streamed bodies that cannot be completed", () => {
   const text = Buffer.from("hello ".repeat(1000));
   const failures: Array<[string, (client: H2Client, stream: http2.ServerHttp2Stream) => void, RegExp]> = [
@@ -363,5 +380,33 @@ describe("HTTP/2 streamed body with a timeout", () => {
     const second = client.request({ url: URL_ });
     push(headers(1, field("x-a", "1", 0x40), Flags.END_HEADERS | Flags.END_STREAM), headers(3, [STATUS_200, 0xbe], Flags.END_HEADERS | Flags.END_STREAM));
     assert.equal((await second).headers["x-a"], "1");
+  });
+});
+
+describe("HTTP/2 buffered request with a timeout", () => {
+  it("cancels only its own stream when no response arrives", { timeout: 2000 }, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { client, sent, push } = scripted(t);
+    const first = assert.rejects(client.request({ url: URL_, timeout: 100 }), { name: "TimeoutError", message: "HTTP/2 request timed out" });
+    await nextTurn();
+    assert.deepEqual(
+      sent.filter((f) => f.type === FrameType.HEADERS).map((f) => f.streamId),
+      [1],
+    );
+    t.mock.timers.tick(99);
+    assert.equal(client.hasOpenStreams, true);
+    t.mock.timers.tick(1);
+    await first;
+    const second = client.request({ url: URL_ });
+    push(headers(3, [STATUS_200], Flags.END_HEADERS | Flags.END_STREAM));
+    assert.equal((await second).status, 200);
+    assert.deepEqual(
+      sent.filter((f) => f.type === FrameType.RST_STREAM).map((f) => [f.streamId, f.payload.toString("hex")]),
+      [[1, "00000008"]],
+    );
+    assert.equal(
+      sent.some((f) => f.type === FrameType.GOAWAY),
+      false,
+    );
   });
 });

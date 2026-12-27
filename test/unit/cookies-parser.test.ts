@@ -58,6 +58,7 @@ describe("parseSetCookie", () => {
       const c = parseSetCookie("k=v", url("https://www.example.com/path"));
       assert.notEqual(c, null);
       assert.equal(c!.domain, "www.example.com");
+      assert.equal(c!.hostOnly, true);
     });
 
     it("strips leading dot from domain attribute", () => {
@@ -66,11 +67,14 @@ describe("parseSetCookie", () => {
       assert.equal(c!.domain, "example.com");
     });
 
-    it("accepts domain matching the request hostname", () => {
-      const c = parseSetCookie("k=v; Domain=example.com", url("https://example.com/"));
-      assert.notEqual(c, null);
-      assert.equal(c!.domain, "example.com");
-    });
+    for (const domain of ["example.com", ".example.com"]) {
+      it(`gives a cookie with Domain=${domain} the scope of the domain, also when it is the request hostname`, () => {
+        const c = parseSetCookie(`k=v; Domain=${domain}`, url("https://example.com/"));
+        assert.notEqual(c, null);
+        assert.equal(c!.domain, "example.com");
+        assert.equal(c!.hostOnly, false);
+      });
+    }
 
     it("accepts domain that is a parent of request hostname", () => {
       const c = parseSetCookie("k=v; Domain=example.com", url("https://sub.example.com/"));
@@ -233,6 +237,10 @@ describe("parseSetCookie", () => {
 
     it("rejects __Host- with non-/ path", () => {
       assert.equal(parseSetCookie("__Host-id=abc; Secure; Path=/foo", url("https://example.com/")), null);
+    });
+
+    it("rejects __Host- with a Domain attribute that is the request host", () => {
+      assert.equal(parseSetCookie("__Host-id=abc; Secure; Path=/; Domain=example.com", url("https://example.com/")), null);
     });
 
     it("rejects __Host- with Domain attribute different from request host", () => {

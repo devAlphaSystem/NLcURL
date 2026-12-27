@@ -3,13 +3,13 @@ import { createCipheriv, createDecipheriv, type CipherGCMTypes } from "node:cryp
 import { Duplex } from "node:stream";
 import type { ITLSEngine, TLSConnectOptions, TLSConnectionInfo, TLSSocket } from "../types.js";
 import type { BrowserProfile } from "../../fingerprints/types.js";
-import { TLSError } from "../../core/errors.js";
+import { NLcURLError, TLSError } from "../../core/errors.js";
 import { performHandshake, type HandshakeResult } from "./handshake.js";
 import { wrapEncryptedRecord, unwrapEncryptedRecord, readRecord, writeRecord, type AEADAlgorithm, type TLSRecord } from "./record-layer.js";
 import { RecordType, ProtocolVersion, HandshakeType, ExtensionType } from "../constants.js";
 import { DEFAULT_PROFILE } from "../../fingerprints/database.js";
 import { alpnData } from "../../fingerprints/extensions.js";
-import { parseECHConfigList, extractFirstECHConfigRaw, type ECHEncryptionParams } from "../ech.js";
+import { selectECHConfig } from "../ech.js";
 import { hkdfExpandLabel, hashLength, keyIVLengths, deriveResumptionMasterSecret, derivePSK, type HashAlgorithm } from "./key-schedule.js";
 
 const AEAD_TAG_SIZE = 16;
@@ -321,6 +321,16 @@ class StealthTLSStream extends Duplex {
 
 import { TLSSessionCache } from "../session-cache.js";
 
+/**
+ * Refuse certificate revocation lists, because the stealth engine cannot check them.
+ *
+ * @param {TLSConnectOptions["crl"]} crl - Revocation lists of the caller.
+ * @throws {NLcURLError} If there is a list.
+ */
+export function refuseRevocationLists(crl: TLSConnectOptions["crl"]): void {
+  if (crl !== undefined) throw new NLcURLError("Stealth TLS does not support certificate revocation lists", "ERR_VALIDATION");
+}
+
 /** TLS engine that performs a custom handshake for browser fingerprint impersonation. */
 export class StealthTLSEngine implements ITLSEngine {
   private readonly sessionCache: TLSSessionCache;
@@ -342,23 +352,20 @@ export class StealthTLSEngine implements ITLSEngine {
    * @returns {Promise<TLSSocket>} Connected TLS socket with fingerprint-accurate handshake.
    */
   async connect(options: TLSConnectOptions, profile?: BrowserProfile): Promise<TLSSocket> {
+    try {
+      refuseRevocationLists(options.crl);
+    } catch (err) {
+      options.socket?.destroy();
+      throw err;
+    }
+
     const effectiveProfile = withAlpn(profile ?? DEFAULT_PROFILE, options.alpnProtocols);
     const hostname = options.servername ?? options.host;
 
     const rawSocket = options.socket ? options.socket : await tcpConnect(options.host, options.port, options.timeout, options.signal);
 
     try {
-      let echParams: ECHEncryptionParams | undefined;
-      if (options.echConfigList) {
-        const parsed = parseECHConfigList(options.echConfigList);
-        if (parsed && parsed.configs.length > 0) {
-          const configRaw = extractFirstECHConfigRaw(options.echConfigList);
-          if (configRaw) {
-            echParams = { config: parsed.configs[0]!, configRaw };
-          }
-        }
-      }
-
+      const echParams = options.echConfigList ? (selectECHConfig(options.echConfigList) ?? undefined) : undefined;
       const handshake = await limitHandshake(performHandshake(rawSocket, effectiveProfile, hostname, options.insecure ?? false, options.pinnedPublicKey, echParams), options.timeout ?? 30_000, options.signal);
 
       const stream = new StealthTLSStream(rawSocket, handshake);

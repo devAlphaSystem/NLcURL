@@ -1,7 +1,8 @@
 import type { Duplex, PassThrough, Readable } from "node:stream";
 import type { NLcURLRequest, RequestTimings } from "../../core/request.js";
 import { NLcURLResponse } from "../../core/response.js";
-import { HTTPError, TimeoutError, ProtocolError } from "../../core/errors.js";
+import { AbortError, HTTPError, TimeoutError, ProtocolError } from "../../core/errors.js";
+import { validateHeaderValue } from "../../core/validation.js";
 import { decompressBody } from "../../utils/encoding.js";
 import type { H2Profile } from "../../fingerprints/types.js";
 import { HPACKEncoder, HPACKDecoder } from "./hpack.js";
@@ -21,6 +22,7 @@ interface H2Stream {
   reject: (err: Error) => void;
   timings: Partial<RequestTimings>;
   timer?: ReturnType<typeof setTimeout>;
+  onAbort?: () => void;
   bodyStream?: PassThrough;
   responseResolved?: boolean;
   sendTimestamp: number;
@@ -50,6 +52,7 @@ export class H2Client {
   private streamRecvWindows = new Map<number, number>();
 
   private serverMaxConcurrentStreams = Infinity;
+  private settingsReceived = false;
   private serverMaxFrameSize = 16384;
   private localMaxFrameSize = 16384;
   private serverMaxHeaderListSize = Infinity;
@@ -57,7 +60,6 @@ export class H2Client {
   private connectionSendWindow = DEFAULT_INITIAL_WINDOW_SIZE;
   private initialStreamSendWindow = DEFAULT_INITIAL_WINDOW_SIZE;
 
-  private concurrencyWaiters: Array<() => void> = [];
   private streamSendWindows = new Map<number, number>();
   private pendingSendData = new Map<number, { data: Buffer; endStream: boolean; resolve: () => void }[]>();
 
@@ -71,8 +73,8 @@ export class H2Client {
   /** Callback invoked when the connection is closed. */
   onClose?: () => void;
 
-  /** Callback invoked when the server ends or resets a stream. */
-  onStreamEnd?: () => void;
+  /** Callback invoked when {@link freeStreams} or {@link isClosed} may have changed: after a stream, SETTINGS or GOAWAY. */
+  onCapacityChange?: () => void;
 
   /**
    * Create a new HTTP/2 client.
@@ -99,14 +101,19 @@ export class H2Client {
     });
   }
 
-  /** Whether the client connection has been closed. */
+  /** Whether the connection takes no new requests, because it has closed or the server sent GOAWAY. */
   get isClosed(): boolean {
-    return this._closed;
+    return this._closed || this._goawayReceived;
   }
 
   /** Whether any request is still waiting for the end of its response. */
   get hasOpenStreams(): boolean {
     return this.streams.size > 0;
+  }
+
+  /** Number of requests that the server accepts now. Until its SETTINGS arrive, only one, because a server refuses the streams above its limit. */
+  get freeStreams(): number {
+    return (this.settingsReceived ? this.serverMaxConcurrentStreams : 1) - this.streams.size;
   }
 
   /** Send the HTTP/2 connection preface and initial SETTINGS. */
@@ -169,18 +176,11 @@ export class H2Client {
    * @returns {Promise<NLcURLResponse>} Buffered HTTP response.
    */
   async request(req: NLcURLRequest, timings: Partial<RequestTimings> = {}): Promise<NLcURLResponse> {
-    if (this._closed) {
+    if (this.isClosed) {
       throw new ProtocolError("HTTP/2 connection is closed");
     }
 
     if (!this.prefaceSent) this.sendPreface();
-
-    if (this.streams.size >= this.serverMaxConcurrentStreams) {
-      await this.waitForStreamSlot();
-      if (this._closed) {
-        throw new ProtocolError("HTTP/2 connection is closed");
-      }
-    }
 
     const headers = this.buildRequestHeaders(req);
     const bodyBuf = serializeBody(req.body ?? null);
@@ -218,7 +218,7 @@ export class H2Client {
         this.sendDataWithFlowControl(streamId, bodyBuf, true);
       }
 
-      this.startTimer(h2stream);
+      this.watchLimits(h2stream);
     });
   }
 
@@ -230,18 +230,11 @@ export class H2Client {
    * @returns {Promise<NLcURLResponse>} HTTP response with a readable body stream.
    */
   async streamRequest(req: NLcURLRequest, timings: Partial<RequestTimings> = {}): Promise<NLcURLResponse> {
-    if (this._closed) {
+    if (this.isClosed) {
       throw new ProtocolError("HTTP/2 connection is closed");
     }
 
     if (!this.prefaceSent) this.sendPreface();
-
-    if (this.streams.size >= this.serverMaxConcurrentStreams) {
-      await this.waitForStreamSlot();
-      if (this._closed) {
-        throw new ProtocolError("HTTP/2 connection is closed");
-      }
-    }
 
     const headers = this.buildRequestHeaders(req);
     const bodyBuf = serializeBody(req.body ?? null);
@@ -289,7 +282,7 @@ export class H2Client {
         resolve(resp);
       };
 
-      this.startTimer(h2stream);
+      this.watchLimits(h2stream);
     });
   }
 
@@ -298,7 +291,7 @@ export class H2Client {
     if (this._closed) return;
     this._closed = true;
     for (const [, s] of this.streams) {
-      if (s.timer) clearTimeout(s.timer);
+      this.unwatchLimits(s);
       s.reject(new ProtocolError("HTTP/2 connection closed", 0));
     }
     this.streams.clear();
@@ -320,7 +313,7 @@ export class H2Client {
     this._closed = true;
     this.stream.destroy();
     for (const [, s] of this.streams) {
-      if (s.timer) clearTimeout(s.timer);
+      this.unwatchLimits(s);
       s.reject(err);
     }
     this.streams.clear();
@@ -387,6 +380,10 @@ export class H2Client {
       headers.push(["content-type", contentType]);
     }
 
+    for (const [name, value] of headers) {
+      if (!name.startsWith(":")) validateHeaderValue(name, value);
+    }
+
     if (this.serverMaxHeaderListSize !== Infinity) {
       let totalSize = 0;
       for (const [name, value] of headers) {
@@ -435,7 +432,7 @@ export class H2Client {
       this._closed = true;
       this.write(buildGoawayFrame(0, 1));
       for (const [, s] of this.streams) {
-        if (s.timer) clearTimeout(s.timer);
+        this.unwatchLimits(s);
         s.reject(new ProtocolError("Protocol error: expected CONTINUATION frame", 1));
       }
       this.streams.clear();
@@ -447,8 +444,10 @@ export class H2Client {
       case FrameType.SETTINGS:
         if (!(frame.flags & Flags.ACK)) {
           this.applyServerSettings(frame.payload);
+          this.settingsReceived = true;
           this.write(buildSettingsFrame([], true));
           this.flushPendingSendData(0);
+          this.onCapacityChange?.();
         }
         break;
 
@@ -488,7 +487,7 @@ export class H2Client {
           this._closed = true;
           this.write(buildGoawayFrame(0, 1));
           for (const [, s] of this.streams) {
-            if (s.timer) clearTimeout(s.timer);
+            this.unwatchLimits(s);
             s.reject(new ProtocolError("Protocol error: unexpected CONTINUATION frame", 1));
           }
           this.streams.clear();
@@ -505,7 +504,7 @@ export class H2Client {
           this._closed = true;
           this.write(buildGoawayFrame(0, 6));
           for (const [, s] of this.streams) {
-            if (s.timer) clearTimeout(s.timer);
+            this.unwatchLimits(s);
             s.reject(new ProtocolError("CONTINUATION header block too large", 6));
           }
           this.streams.clear();
@@ -571,7 +570,7 @@ export class H2Client {
           this._closed = true;
           this.write(buildGoawayFrame(0, 11));
           for (const [, s] of this.streams) {
-            if (s.timer) clearTimeout(s.timer);
+            this.unwatchLimits(s);
             s.reject(new ProtocolError("RST_STREAM flood detected (ENHANCE_YOUR_CALM)", 11));
           }
           this.streams.clear();
@@ -603,7 +602,7 @@ export class H2Client {
         this.write(buildGoawayFrame(0, 1));
         this._closed = true;
         for (const [, s] of this.streams) {
-          if (s.timer) clearTimeout(s.timer);
+          this.unwatchLimits(s);
           s.reject(new ProtocolError("Server sent PUSH_PROMISE after ENABLE_PUSH=0", 1));
         }
         this.streams.clear();
@@ -612,24 +611,23 @@ export class H2Client {
 
       case FrameType.GOAWAY: {
         requireLength(frame, "GOAWAY", frame.payload.length >= 8);
-        this._closed = true;
         this._goawayReceived = true;
         const lastStreamId = frame.payload.readUInt32BE(0) & 0x7fffffff;
         const errorCode = frame.payload.readUInt32BE(4);
         for (const [id, s] of this.streams) {
           if (id > lastStreamId) {
-            if (s.timer) clearTimeout(s.timer);
             if (errorCode !== 0) {
               s.reject(new ProtocolError(`HTTP/2 GOAWAY: error code ${errorCode}`, errorCode));
             } else {
               s.reject(new ProtocolError("HTTP/2 GOAWAY: graceful shutdown", 0));
             }
-            this.streams.delete(id);
+            this.removeStream(s);
           }
         }
         if (this.streams.size === 0) {
           this.onClose?.();
         }
+        this.onCapacityChange?.();
         break;
       }
 
@@ -757,6 +755,7 @@ export class H2Client {
       s.reject(err as Error);
       return;
     }
+    outputStream.once("close", () => this.cancelStream(s, new HTTPError("Response body was closed", 0)));
     const response = new NLcURLResponse({
       status: s.status,
       statusText: "",
@@ -784,27 +783,36 @@ export class H2Client {
     s.resolve(response);
   }
 
-  /** Limit the time for the response. A streamed body that exceeds the limit fails, and the server is told to stop. */
-  private startTimer(s: H2Stream): void {
+  /** Cancel the request when its time limit passes or its signal aborts. Both also end a streamed body. */
+  private watchLimits(s: H2Stream): void {
     const { ms } = responseTimeout(s.request.timeout);
-    if (ms <= 0) return;
-    s.timer = setTimeout(() => {
-      if (!this.streams.has(s.id)) return;
-      this.write(buildRstStreamFrame(s.id, ErrorCode.CANCEL));
-      this.removeStream(s);
-      s.reject(new TimeoutError("HTTP/2 request timed out", "response"));
-      this.checkGoawayDrain();
-    }, ms);
+    if (ms > 0) s.timer = setTimeout(() => this.cancelStream(s, new TimeoutError("HTTP/2 request timed out", "response")), ms);
+    s.onAbort = () => this.cancelStream(s, new AbortError());
+    s.request.signal?.addEventListener("abort", s.onAbort, { once: true });
+  }
+
+  /** Fail a request that is still open, and tell the server to stop. */
+  private cancelStream(s: H2Stream, err: Error): void {
+    if (!this.streams.has(s.id)) return;
+    this.write(buildRstStreamFrame(s.id, ErrorCode.CANCEL));
+    this.removeStream(s);
+    s.reject(err);
+    this.checkGoawayDrain();
+  }
+
+  /** Clear the timer and the abort listener from {@link watchLimits}. */
+  private unwatchLimits(s: H2Stream): void {
+    clearTimeout(s.timer);
+    if (s.onAbort) s.request.signal?.removeEventListener("abort", s.onAbort);
   }
 
   private removeStream(s: H2Stream): void {
-    clearTimeout(s.timer);
+    this.unwatchLimits(s);
     this.streams.delete(s.id);
     this.streamRecvWindows.delete(s.id);
     this.streamSendWindows.delete(s.id);
     this.pendingSendData.delete(s.id);
-    this.releaseStreamSlot();
-    this.onStreamEnd?.();
+    this.onCapacityChange?.();
   }
 
   private async finalizeStream(s: H2Stream): Promise<void> {
@@ -940,7 +948,7 @@ export class H2Client {
 
   private handleError(err: Error): void {
     for (const [, s] of this.streams) {
-      if (s.timer) clearTimeout(s.timer);
+      this.unwatchLimits(s);
       s.reject(new HTTPError(err.message, 0));
     }
     this.streams.clear();
@@ -951,27 +959,9 @@ export class H2Client {
     this.onClose?.();
   }
 
-  private async waitForStreamSlot(): Promise<void> {
-    while (this.streams.size >= this.serverMaxConcurrentStreams) {
-      await new Promise<void>((resolve) => {
-        this.concurrencyWaiters.push(resolve);
-      });
-      if (this._closed) {
-        throw new ProtocolError("HTTP/2 connection closed while waiting for stream slot");
-      }
-    }
-  }
-
-  private releaseStreamSlot(): void {
-    if (this.concurrencyWaiters.length > 0) {
-      const waiter = this.concurrencyWaiters.shift()!;
-      waiter();
-    }
-  }
-
   private handleClose(): void {
     for (const [, s] of this.streams) {
-      if (s.timer) clearTimeout(s.timer);
+      this.unwatchLimits(s);
       s.reject(new HTTPError("HTTP/2 connection closed", 0));
     }
     this.streams.clear();
@@ -979,8 +969,6 @@ export class H2Client {
     this.streamSendWindows.clear();
     this.pendingSendData.clear();
     this._closed = true;
-    for (const waiter of this.concurrencyWaiters) waiter();
-    this.concurrencyWaiters.length = 0;
     this.onClose?.();
   }
 

@@ -57,7 +57,12 @@ export class InterceptorChain {
   async processResponse(response: NLcURLResponse): Promise<NLcURLResponse> {
     let resp = response;
     for (const fn of this.responseInterceptors) {
-      resp = await fn(resp);
+      try {
+        resp = await fn(resp);
+      } catch (err) {
+        resp.body?.destroy();
+        throw err;
+      }
     }
     return resp;
   }

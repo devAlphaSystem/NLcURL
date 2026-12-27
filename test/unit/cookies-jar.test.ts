@@ -14,6 +14,12 @@ function makeHeaders(setCookies: string[]): [Record<string, string>, Array<[stri
   return [{}, raw];
 }
 
+/** Arguments of setCookies for a response from the URL. */
+function withUrl(setCookies: string[], url: URL): Parameters<CookieJar["setCookies"]> {
+  const [headers, rawHeaders] = makeHeaders(setCookies);
+  return [headers, url, rawHeaders];
+}
+
 describe("CookieJar", () => {
   describe("constructor", () => {
     it("creates empty jar with default limits", () => {
@@ -289,6 +295,112 @@ describe("CookieJar", () => {
       assert.ok(jar2.size >= 1);
     });
 
+    it("keeps the scope and the last value of host-only, __Host- and domain cookies", () => {
+      const source = u("https://a.example.com/");
+      const child = u("https://sub.a.example.com/");
+      const jar = new CookieJar();
+      jar.setCookies(...withUrl(["ho=A; Path=/", "__Host-h=3; Secure; Path=/", "dom=1; Domain=a.example.com; Path=/"], source));
+      assert.equal(jar.getCookieHeader(source), "ho=A; __Host-h=3; dom=1");
+      assert.equal(jar.getCookieHeader(child), "dom=1");
+
+      jar.setCookies(...withUrl(["ho=B; Path=/"], source));
+      const exported = jar.toNetscapeString();
+      const scopes = exported
+        .trim()
+        .split("\n")
+        .slice(1)
+        .map((line) => line.split("\t"))
+        .map(([domain, flag, , , , name, value]) => [name, value, domain, flag]);
+      assert.deepEqual(scopes, [
+        ["ho", "B", "a.example.com", "FALSE"],
+        ["__Host-h", "3", "a.example.com", "FALSE"],
+        ["dom", "1", ".a.example.com", "TRUE"],
+      ]);
+
+      const reopened = new CookieJar();
+      reopened.loadNetscapeString(exported);
+      assert.equal(reopened.getCookieHeader(source), "ho=B; __Host-h=3; dom=1");
+      assert.equal(reopened.getCookieHeader(child), "dom=1");
+    });
+
+    for (const [name, row, onHost, onChild] of [
+      ["FALSE with a bare host in a curl file as host-only", "a.example.com\tFALSE\t/\tFALSE\t0\tk\tv", "k=v", ""],
+      ["FALSE with a leading dot as host-only", ".A.example.com\tFALSE\t/\tFALSE\t0\tk\tv\tFALSE", "k=v", ""],
+      ["TRUE with a leading dot as a domain cookie", ".a.example.com\tTRUE\t/\tFALSE\t0\tk\tv\tFALSE", "k=v", "k=v"],
+      ["TRUE with a bare host as a domain cookie", "a.example.com\tTRUE\t/\tFALSE\t0\tk\tv", "k=v", "k=v"],
+      ["false as host-only", "a.example.com\tfalse\t/\tFALSE\t0\tk\tv", "k=v", ""],
+      ["True as a domain cookie", "a.example.com\tTrue\t/\tFALSE\t0\tk\tv", "k=v", "k=v"],
+      ["another value as host-only", ".a.example.com\tmaybe\t/\tFALSE\t0\tk\tv", "k=v", ""],
+      ["an empty value as host-only", "a.example.com\t\t/\tFALSE\t0\tk\tv", "k=v", ""],
+      ["TRUE on a __Host- cookie as host-only", "a.example.com\tTRUE\t/\tTRUE\t0\t__Host-k\tv", "__Host-k=v", ""],
+      ["TRUE with a leading dot on a __Host- cookie, as 0.16 wrote it, as host-only", ".a.example.com\tTRUE\t/\tTRUE\t0\t__Host-k\tv\tFALSE", "__Host-k=v", ""],
+    ] as const) {
+      it(`loadNetscapeString reads the subdomain flag ${name}`, () => {
+        const jar = new CookieJar();
+        jar.loadNetscapeString(row);
+        assert.equal(jar.getCookieHeader(u("https://a.example.com/")), onHost);
+        assert.equal(jar.getCookieHeader(u("https://sub.a.example.com/")), onChild);
+        const rewritten = new CookieJar();
+        rewritten.loadNetscapeString(jar.toNetscapeString());
+        assert.deepEqual([rewritten.getCookieHeader(u("https://a.example.com/")), rewritten.getCookieHeader(u("https://sub.a.example.com/"))], [onHost, onChild]);
+      });
+    }
+
+    it("reads the secure and HttpOnly flags in any letter case, and the HttpOnly rows of curl", () => {
+      const jar = new CookieJar();
+      jar.loadNetscapeString(["a.example.com\tfalse\t/\ttrue\t0\ts\t1\ttrue", "#HttpOnly_.a.example.com\tTRUE\t/\tFALSE\t0\th\t2", "#HttpOnly"].join("\n"));
+      assert.deepEqual(
+        jar.all({ includeHttpOnly: true }).map(({ name, domain, hostOnly, secure, httpOnly }) => [name, domain, hostOnly, secure, httpOnly]),
+        [
+          ["s", "a.example.com", true, true, true],
+          ["h", "a.example.com", false, false, true],
+        ],
+      );
+      assert.equal(jar.getCookieHeader(u("http://a.example.com/")), "h=2");
+    });
+
+    it("keeps the last value and the exact host of a cookie from an IPv6 address", () => {
+      const source = u("https://[::1]/");
+      const jar = new CookieJar();
+      for (const value of ["light", "dark"]) jar.setCookies(...withUrl([`__Host-theme=${value}; Secure; Path=/`], source));
+      const reopened = new CookieJar();
+      reopened.loadNetscapeString(jar.toNetscapeString());
+      assert.equal(reopened.getCookieHeader(source), "__Host-theme=dark");
+      assert.equal(reopened.getCookieHeader(u("https://[::2]/")), "");
+      assert.equal(reopened.all()[0]!.hostOnly, true);
+    });
+
+    for (const [host, size] of [
+      ["::1", 1],
+      ["[0:0:0:0:0:0:0:1]", 1],
+      ["intranet", 0],
+      ["[intranet]", 0],
+      ["fe80::1%eth0", 0],
+    ] as const) {
+      it(`loadNetscapeString ${size ? "loads" : "refuses"} the host ${host}`, () => {
+        const jar = new CookieJar();
+        jar.loadNetscapeString(`${host}\tFALSE\t/\tFALSE\t0\tk\tv`);
+        assert.equal(jar.size, size);
+        assert.equal(jar.getCookieHeader(u("http://[::1]/")), size ? "k=v" : "");
+      });
+    }
+
+    for (const [name, end] of [
+      ["LF", "\n"],
+      ["CRLF", "\r\n"],
+    ] as const) {
+      it(`keeps a seven-column row with an empty value and ${name} line ends when the file is written again`, () => {
+        const source = u("https://a.example.com/");
+        const rows = ["# Netscape HTTP Cookie File", "", "a.example.com\tFALSE\t/\tTRUE\t0\t__Host-pref\t", "  # comment", "a.example.com\tFALSE\t/\tFALSE\t0\tlast\tv", ""];
+        const jar = new CookieJar();
+        jar.loadNetscapeString(rows.join(end));
+        assert.equal(jar.getCookieHeader(source), "__Host-pref=; last=v");
+        const reopened = new CookieJar();
+        reopened.loadNetscapeString(jar.toNetscapeString());
+        assert.equal(reopened.getCookieHeader(source), "__Host-pref=; last=v");
+      });
+    }
+
     it("loadNetscapeString skips comment and blank lines", () => {
       const jar = new CookieJar();
       jar.loadNetscapeString("# comment\n\n");
@@ -297,7 +409,7 @@ describe("CookieJar", () => {
 
     it("loadNetscapeString validates __Host- prefix rules", () => {
       const jar = new CookieJar();
-      jar.loadNetscapeString(".example.com\tTRUE\t/\tTRUE\t0\t__Host-id\tabc\tFALSE");
+      jar.loadNetscapeString(".example.com\tTRUE\t/\tFALSE\t0\t__Host-id\tnot secure\tFALSE\n.example.com\tTRUE\t/app\tTRUE\t0\t__Host-id\tother path\tFALSE");
       assert.equal(jar.size, 0);
     });
 

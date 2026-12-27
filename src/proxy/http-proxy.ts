@@ -1,6 +1,7 @@
 import * as net from "node:net";
 import * as tls from "node:tls";
 import { ProxyError } from "../core/errors.js";
+import { sniName } from "../utils/url.js";
 
 /** Configuration for connecting through an HTTP CONNECT proxy. */
 export interface HttpProxyOptions {
@@ -12,6 +13,8 @@ export interface HttpProxyOptions {
   auth?: string;
   /** Connection timeout in milliseconds. */
   timeout?: number;
+  /** Signal that ends the connection attempt and closes its socket. */
+  signal?: AbortSignal;
   /** IP address family to use (`4` or `6`). */
   family?: 4 | 6;
   /** Connect to the proxy over TLS (HTTPS proxy). */
@@ -28,6 +31,7 @@ export interface HttpProxyOptions {
  */
 export async function httpProxyConnect(proxy: HttpProxyOptions, targetHost: string, targetPort: number): Promise<net.Socket> {
   return new Promise<net.Socket>((resolve, reject) => {
+    if (proxy.signal?.aborted) throw new ProxyError("Proxy connection aborted");
     let settled = false;
 
     let socket: net.Socket | tls.TLSSocket;
@@ -35,6 +39,7 @@ export async function httpProxyConnect(proxy: HttpProxyOptions, targetHost: stri
       const tlsOpts = {
         host: proxy.host,
         port: proxy.port,
+        servername: sniName(proxy.host),
         rejectUnauthorized: true,
         ...(proxy.family ? { family: proxy.family } : {}),
       };
@@ -127,12 +132,19 @@ export async function httpProxyConnect(proxy: HttpProxyOptions, targetHost: stri
       socket.on("readable", onReadable);
     });
 
-    socket.once("error", (err) => {
+    const onAbort = () => {
+      if (!settled) socket.destroy(new Error("aborted"));
+    };
+    proxy.signal?.addEventListener("abort", onAbort, { once: true });
+
+    const onFailure = (err: Error) => {
       if (!settled) {
         settled = true;
         if (timer) clearTimeout(timer);
         reject(new ProxyError(`Proxy connection failed: ${err.message}`));
       }
-    });
+    };
+    socket.once("error", onFailure);
+    socket.once("close", () => onFailure(new Error("the proxy closed the connection")));
   });
 }

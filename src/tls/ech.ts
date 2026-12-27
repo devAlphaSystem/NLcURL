@@ -1,4 +1,7 @@
-import { randomBytes, createHmac, createCipheriv, generateKeyPairSync, diffieHellman, createPrivateKey, createPublicKey, type CipherGCMTypes } from "node:crypto";
+import { randomBytes, createHmac, createCipheriv, generateKeyPairSync, diffieHellman, createPublicKey, type CipherGCMTypes } from "node:crypto";
+import { TLSError } from "../core/errors.js";
+import { BufferReader } from "../utils/buffer-reader.js";
+import { AlertDescription, ExtensionType } from "./constants.js";
 
 /** Parsed individual Encrypted Client Hello configuration entry. */
 export interface ECHConfig {
@@ -24,13 +27,13 @@ export interface ECHParameters {
 
 /** User-facing options for Encrypted Client Hello. */
 export interface ECHOptions {
-  /** Enable ECH support. */
+  /** Whether to use ECH. The default uses it with stealth TLS when a configuration is known. `true` is refused without stealth TLS, and `false` ignores the other options. */
   enabled?: boolean;
-  /** Base64 or binary ECHConfigList. */
+  /** Base64 or binary ECHConfigList. It is refused without stealth TLS. */
   echConfigList?: string | Buffer;
-  /** Send a GREASE ECH extension when no real config is available. */
+  /** Not supported: `true` is refused. A browser profile sends its own GREASE ECH extension without this option. */
   grease?: boolean;
-  /** Maximum number of ECH retry attempts. */
+  /** No effect. A connection that the server rejects is not tried again. */
   maxRetries?: number;
 }
 
@@ -141,82 +144,101 @@ export function generateGreaseECH(): Buffer {
   return buf;
 }
 
-/** Parsed HPKE key configuration from an ECHConfig entry. */
-export interface HpkeKeyConfig {
-  /** Configuration identifier byte. */
+/** The ECHConfig that the client uses for a connection. */
+export interface ECHEncryptionParams {
+  /** Exact bytes of the entry, with its version and length. */
+  configRaw: Buffer;
   configId: number;
-  /** Key Encapsulation Mechanism identifier. */
-  kemId: number;
-  /** Receiver's public key bytes. */
+  /** X25519 public key of the server. */
   publicKey: Buffer;
-  /** Supported KDF and AEAD cipher suite pairs. */
-  cipherSuites: Array<{ kdfId: number; aeadId: number }>;
+  kdfId: number;
+  aeadId: number;
+  maximumNameLength: number;
+  /** Host name for the outer ClientHello. */
+  publicName: string;
 }
 
+const KEM_X25519_SHA256 = 0x0020;
+const KDF_SHA256 = 0x0001;
+
+/** Supported HPKE ciphers by AEAD identifier. */
+const AEADS: ReadonlyMap<number, { algorithm: string; keyLength: number }> = new Map([
+  [0x0001, { algorithm: "aes-128-gcm", keyLength: 16 }],
+  [0x0003, { algorithm: "chacha20-poly1305", keyLength: 32 }],
+]);
+
+/** Dot-separated labels of letters, digits and hyphens. A last label like a number would be an IPv4 address. */
+const PUBLIC_NAME = /^(?!(?:.*\.)?(?:\d+|0x[0-9a-f]*)$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/i;
+
 /**
- * Parse the HPKE key configuration from ECHConfig contents.
+ * Choose the first entry of an ECHConfigList that this client supports (RFC 9849 section 4).
  *
- * @param {Buffer} contents - Raw contents buffer of an ECHConfig entry.
- * @returns {HpkeKeyConfig|null} Parsed HPKE key config, or `null` if malformed.
+ * @param {Buffer} echConfigList - Serialized ECHConfigList.
+ * @returns {ECHEncryptionParams | null} Selected entry, or `null` when the list is valid but has no supported entry.
+ * @throws {TLSError} If the list is malformed.
  */
-export function parseHpkeKeyConfig(contents: Buffer): HpkeKeyConfig | null {
-  if (contents.length < 7) return null;
-
-  let offset = 0;
-  const configId = contents[offset]!;
-  offset += 1;
-
-  const kemId = contents.readUInt16BE(offset);
-  offset += 2;
-
-  if (offset + 2 > contents.length) return null;
-  const pkLen = contents.readUInt16BE(offset);
-  offset += 2;
-
-  if (offset + pkLen > contents.length) return null;
-  const publicKey = Buffer.from(contents.subarray(offset, offset + pkLen));
-  offset += pkLen;
-
-  if (offset + 2 > contents.length) return null;
-  const csLen = contents.readUInt16BE(offset);
-  offset += 2;
-
-  const cipherSuites: Array<{ kdfId: number; aeadId: number }> = [];
-  const csEnd = offset + csLen;
-  while (offset + 4 <= csEnd) {
-    const kdfId = contents.readUInt16BE(offset);
-    offset += 2;
-    const aeadId = contents.readUInt16BE(offset);
-    offset += 2;
-    cipherSuites.push({ kdfId, aeadId });
+export function selectECHConfig(echConfigList: Buffer): ECHEncryptionParams | null {
+  try {
+    let selected: ECHEncryptionParams | null = null;
+    for (const { version, contents, raw } of readECHConfigList(echConfigList)) {
+      if (version === ExtensionType.ENCRYPTED_CLIENT_HELLO) selected ??= readECHConfig(contents, raw);
+    }
+    return selected;
+  } catch (err) {
+    if (err instanceof RangeError) throw new TLSError("Malformed ECH configuration list", AlertDescription.DECODE_ERROR, err);
+    throw err;
   }
-
-  return { configId, kemId, publicKey, cipherSuites };
 }
 
-/**
- * Extract the maximum name length field from ECHConfig contents.
- *
- * @param {Buffer} contents - Raw ECHConfig contents.
- * @returns {number} Maximum name length, or `0` if unparseable.
- */
-export function getMaxNameLength(contents: Buffer): number {
-  if (contents.length < 7) return 0;
+/** Split an ECHConfigList into its entries. Throws a RangeError when the framing is invalid. */
+export function readECHConfigList(data: Buffer): Array<{ version: number; contents: Buffer; raw: Buffer }> {
+  const list = readExactly(data, (reader) => reader.readVector16());
+  if (list.length === 0) throw new RangeError("Empty ECHConfigList");
+  const reader = new BufferReader(list);
+  const entries: Array<{ version: number; contents: Buffer; raw: Buffer }> = [];
+  while (reader.remaining > 0) {
+    const start = reader.position;
+    const version = reader.readUInt16();
+    const contents = reader.readVector16();
+    entries.push({ version, contents, raw: list.subarray(start, reader.position) });
+  }
+  return entries;
+}
 
-  let offset = 0;
-  offset += 1;
-  offset += 2;
+function readExactly<T>(data: Buffer, read: (reader: BufferReader) => T): T {
+  const reader = new BufferReader(data);
+  const value = read(reader);
+  if (reader.remaining > 0) throw new RangeError("Unexpected data after a structure");
+  return value;
+}
 
-  if (offset + 2 > contents.length) return 0;
-  const pkLen = contents.readUInt16BE(offset);
-  offset += 2 + pkLen;
+function readECHConfig(contents: Buffer, configRaw: Buffer): ECHEncryptionParams | null {
+  const config = readExactly(contents, (reader) => ({
+    configId: reader.readUInt8(),
+    kemId: reader.readUInt16(),
+    publicKey: reader.readVector16(),
+    suites: reader.readVector16(),
+    maximumNameLength: reader.readUInt8(),
+    publicName: reader.readVector8().toString("latin1"),
+    extensions: new BufferReader(reader.readVector16()),
+  }));
+  const { configId, publicKey, suites, maximumNameLength, publicName, extensions } = config;
+  if (publicKey.length === 0 || publicName.length === 0) throw new RangeError("Empty field in an ECHConfig");
+  if (suites.length === 0 || suites.length % 4 !== 0) throw new RangeError("Invalid cipher suites in an ECHConfig");
 
-  if (offset + 2 > contents.length) return 0;
-  const csLen = contents.readUInt16BE(offset);
-  offset += 2 + csLen;
+  let hasMandatoryExtension = false;
+  while (extensions.remaining > 0) {
+    if (extensions.readUInt16() >= 0x8000) hasMandatoryExtension = true;
+    extensions.readVector16();
+  }
+  if (hasMandatoryExtension || config.kemId !== KEM_X25519_SHA256 || publicKey.length !== 32 || !PUBLIC_NAME.test(publicName)) return null;
 
-  if (offset >= contents.length) return 0;
-  return contents[offset]!;
+  for (let at = 0; at < suites.length; at += 4) {
+    const kdfId = suites.readUInt16BE(at);
+    const aeadId = suites.readUInt16BE(at + 2);
+    if (kdfId === KDF_SHA256 && AEADS.has(aeadId)) return { configRaw, configId, publicKey, kdfId, aeadId, maximumNameLength, publicName };
+  }
+  return null;
 }
 
 function hpkeHkdfExtract(salt: Buffer, ikm: Buffer): Buffer {
@@ -255,179 +277,79 @@ function labeledExpand(suiteId: Buffer, prk: Buffer, label: string, info: Buffer
   return hpkeHkdfExpand(prk, labeledInfo, length);
 }
 
-function buildX25519PKCS8(raw: Buffer): Buffer {
-  return Buffer.concat([Buffer.from([0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x6e, 0x04, 0x22, 0x04, 0x20]), raw]);
-}
+/** SubjectPublicKeyInfo header of a raw X25519 public key. */
+const X25519_SPKI_HEADER = Buffer.from("302a300506032b656e032100", "hex");
 
-function buildX25519SPKI(raw: Buffer): Buffer {
-  return Buffer.concat([Buffer.from([0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x6e, 0x03, 0x21, 0x00]), raw]);
-}
+/** Create a shared secret for the server key: DHKEM(X25519, HKDF-SHA256), RFC 9180 section 4.1. */
+function encapsulate(publicKey: Buffer): { sharedSecret: Buffer; enc: Buffer } {
+  const ephemeral = generateKeyPairSync("x25519");
+  const enc = Buffer.from(ephemeral.publicKey.export({ type: "spki", format: "der" }).subarray(-32));
 
-function dhkemX25519Encap(pkR: Buffer): { sharedSecret: Buffer; enc: Buffer } {
-  const kp = generateKeyPairSync("x25519");
-  const pkEDer = Buffer.from(kp.publicKey.export({ type: "spki", format: "der" }));
-  const skEDer = Buffer.from(kp.privateKey.export({ type: "pkcs8", format: "der" }));
-  const pkE = Buffer.from(pkEDer.subarray(pkEDer.length - 32));
-  const skE = Buffer.from(skEDer.subarray(skEDer.length - 32));
-
-  const privKey = createPrivateKey({ key: buildX25519PKCS8(skE), format: "der", type: "pkcs8" });
-  const pubKey = createPublicKey({ key: buildX25519SPKI(pkR), format: "der", type: "spki" });
-  const dh = Buffer.from(diffieHellman({ privateKey: privKey, publicKey: pubKey }));
-
-  const enc = Buffer.from(pkE);
-  const kemContext = Buffer.concat([enc, pkR]);
-
-  const kemSuiteId = Buffer.from([0x4b, 0x45, 0x4d, 0x00, 0x20]);
-
-  const prk = labeledExtract(kemSuiteId, Buffer.alloc(0), "shared_secret", dh);
-  const sharedSecret = labeledExpand(kemSuiteId, prk, "shared_secret", kemContext, 32);
-
-  return { sharedSecret, enc };
-}
-
-function aeadParams(aeadId: number): { Nk: number; Nn: number } {
-  switch (aeadId) {
-    case 0x0001:
-      return { Nk: 16, Nn: 12 };
-    case 0x0002:
-      return { Nk: 32, Nn: 12 };
-    case 0x0003:
-      return { Nk: 32, Nn: 12 };
-    default:
-      throw new Error(`Unsupported HPKE AEAD: 0x${aeadId.toString(16)}`);
+  let dh: Buffer;
+  try {
+    dh = diffieHellman({ privateKey: ephemeral.privateKey, publicKey: createPublicKey({ key: Buffer.concat([X25519_SPKI_HEADER, publicKey]), format: "der", type: "spki" }) });
+  } catch (err) {
+    throw new TLSError("Invalid public key in the ECH configuration", AlertDescription.ILLEGAL_PARAMETER, err as Error);
   }
+  if (dh.every((byte) => byte === 0)) throw new TLSError("Invalid public key in the ECH configuration", AlertDescription.ILLEGAL_PARAMETER);
+
+  const suiteId = Buffer.from("KEM\x00\x20", "latin1");
+  const prk = labeledExtract(suiteId, Buffer.alloc(0), "eae_prk", dh);
+  return { sharedSecret: labeledExpand(suiteId, prk, "shared_secret", Buffer.concat([enc, publicKey]), 32), enc };
 }
 
-function aeadAlgorithm(aeadId: number): string {
-  switch (aeadId) {
-    case 0x0001:
-      return "aes-128-gcm";
-    case 0x0002:
-      return "aes-256-gcm";
-    case 0x0003:
-      return "chacha20-poly1305";
-    default:
-      throw new Error(`Unsupported HPKE AEAD: 0x${aeadId.toString(16)}`);
-  }
-}
-
-function hpkeKeyScheduleS(kemId: number, kdfId: number, aeadId: number, sharedSecret: Buffer, info: Buffer): { key: Buffer; baseNonce: Buffer } {
-  const suiteId = Buffer.alloc(10);
-  suiteId.write("HPKE", 0, "ascii");
-  suiteId.writeUInt16BE(kemId, 4);
-  suiteId.writeUInt16BE(kdfId, 6);
-  suiteId.writeUInt16BE(aeadId, 8);
-
-  const { Nk, Nn } = aeadParams(aeadId);
-
-  const pskIdHash = labeledExtract(suiteId, Buffer.alloc(0), "psk_id_hash", Buffer.alloc(0));
-  const infoHash = labeledExtract(suiteId, Buffer.alloc(0), "info_hash", info);
-
-  const ksContext = Buffer.concat([Buffer.from([0x00]), pskIdHash, infoHash]);
-
-  const secret = labeledExtract(suiteId, sharedSecret, "secret", Buffer.alloc(0));
-
-  const key = labeledExpand(suiteId, secret, "key", ksContext, Nk);
-  const baseNonce = labeledExpand(suiteId, secret, "base_nonce", ksContext, Nn);
-
-  return { key, baseNonce };
-}
-
-function hpkeSeal(key: Buffer, baseNonce: Buffer, aad: Buffer, plaintext: Buffer, aeadId: number): Buffer {
-  const alg = aeadAlgorithm(aeadId);
-  const cipher = createCipheriv(alg as CipherGCMTypes, key, baseNonce, { authTagLength: 16 });
-  cipher.setAAD(aad);
-  const encrypted = cipher.update(plaintext);
-  const final = cipher.final();
-  const tag = cipher.getAuthTag();
-  return Buffer.concat([encrypted, final, tag]);
-}
+/** Bytes that the HPKE ciphers add to the plaintext. */
+export const ECH_TAG_LENGTH = 16;
 
 /**
- * Build the outer ECH extension data for a ClientHello.
+ * HPKE sender for the ClientHello messages of one handshake (RFC 9180 section 5, base mode).
  *
- * @param {number} kdfId - KDF identifier.
- * @param {number} aeadId - AEAD identifier.
- * @param {number} configId - ECH config ID.
- * @param {Buffer} enc - HPKE encapsulated key.
- * @param {Buffer} payload - Encrypted inner ClientHello payload.
- * @returns {Buffer} Serialized ECH outer extension bytes.
+ * The key is fixed when the sender is created. Each call of `seal` uses the next sequence number.
  */
-export function buildECHOuterExtData(kdfId: number, aeadId: number, configId: number, enc: Buffer, payload: Buffer): Buffer {
-  const len = 1 + 2 + 2 + 1 + 2 + enc.length + 2 + payload.length;
-  const buf = Buffer.alloc(len);
-  let off = 0;
-  buf[off++] = 0x00;
-  buf.writeUInt16BE(kdfId, off);
-  off += 2;
-  buf.writeUInt16BE(aeadId, off);
-  off += 2;
-  buf[off++] = configId;
-  buf.writeUInt16BE(enc.length, off);
-  off += 2;
-  enc.copy(buf, off);
-  off += enc.length;
-  buf.writeUInt16BE(payload.length, off);
-  off += 2;
-  payload.copy(buf, off);
-  return buf;
-}
+export class ECHSender {
+  /** Encapsulated key for the first ClientHello. */
+  readonly enc: Buffer;
+  /** Configuration that the sender encrypts for. */
+  readonly params: ECHEncryptionParams;
+  private readonly algorithm: string;
+  private readonly key: Buffer;
+  private readonly baseNonce: Buffer;
+  private sequence = 0;
 
-/** Parameters required to encrypt an inner ClientHello with ECH. */
-export interface ECHEncryptionParams {
-  /** Selected ECH configuration entry. */
-  config: ECHConfig;
-  /** Raw bytes of the selected configuration (including version and length). */
-  configRaw: Buffer;
-}
+  constructor(params: ECHEncryptionParams) {
+    const { algorithm, keyLength } = AEADS.get(params.aeadId)!;
+    const { sharedSecret, enc } = encapsulate(params.publicKey);
+    this.params = params;
+    this.enc = enc;
+    this.algorithm = algorithm;
 
-/**
- * Extract the first raw ECHConfig entry from a serialized ECHConfigList.
- *
- * @param {Buffer} echConfigList - Full serialized ECHConfigList buffer.
- * @returns {Buffer | null} Raw config bytes, or `null` if the list is too short.
- */
-export function extractFirstECHConfigRaw(echConfigList: Buffer): Buffer | null {
-  if (echConfigList.length < 6) return null;
-  const totalLength = echConfigList.readUInt16BE(0);
-  if (totalLength + 2 > echConfigList.length) return null;
+    const suiteId = Buffer.from("HPKE\0\0\0\0\0\0", "latin1");
+    suiteId.writeUInt16BE(KEM_X25519_SHA256, 4);
+    suiteId.writeUInt16BE(params.kdfId, 6);
+    suiteId.writeUInt16BE(params.aeadId, 8);
 
-  const configLength = echConfigList.readUInt16BE(4);
-  if (6 + configLength > echConfigList.length) return null;
-
-  return Buffer.from(echConfigList.subarray(2, 6 + configLength));
-}
-
-/**
- * Encrypt an inner ClientHello body using HPKE for Encrypted Client Hello.
- *
- * @param {Buffer} innerCHBody - Serialized inner ClientHello body.
- * @param {Buffer} outerCHAAD - Additional authenticated data from the outer ClientHello.
- * @param {ECHConfig} config - Parsed ECH configuration entry.
- * @param {Buffer} configRaw - Raw bytes of the ECH configuration.
- * @returns {{ extensionData: Buffer; enc: Buffer; kdfId: number; aeadId: number; configId: number }} Extension data, encapsulated key, and algorithm identifiers.
- */
-export function echEncryptInner(innerCHBody: Buffer, outerCHAAD: Buffer, config: ECHConfig, configRaw: Buffer): { extensionData: Buffer; enc: Buffer; kdfId: number; aeadId: number; configId: number } {
-  const hpkeConfig = parseHpkeKeyConfig(config.contents);
-  if (!hpkeConfig) throw new Error("Invalid ECHConfig: cannot parse HPKE key config");
-
-  if (hpkeConfig.kemId !== 0x0020) {
-    throw new Error(`Unsupported KEM: 0x${hpkeConfig.kemId.toString(16)} (only DHKEM(X25519, HKDF-SHA256) = 0x0020)`);
+    const empty = Buffer.alloc(0);
+    const info = Buffer.concat([Buffer.from("tls ech\0", "latin1"), params.configRaw]);
+    const context = Buffer.concat([Buffer.from([0]), labeledExtract(suiteId, empty, "psk_id_hash", empty), labeledExtract(suiteId, empty, "info_hash", info)]);
+    const secret = labeledExtract(suiteId, sharedSecret, "secret", empty);
+    this.key = labeledExpand(suiteId, secret, "key", context, keyLength);
+    this.baseNonce = labeledExpand(suiteId, secret, "base_nonce", context, 12);
   }
 
-  const suite = hpkeConfig.cipherSuites.find((cs) => cs.kdfId === 0x0001 && (cs.aeadId === 0x0001 || cs.aeadId === 0x0003));
-  if (!suite) throw new Error("No supported HPKE cipher suite in ECHConfig");
-
-  const hpkeInfo = Buffer.concat([Buffer.from("tls ech\x00", "ascii"), configRaw]);
-
-  const { sharedSecret, enc } = dhkemX25519Encap(hpkeConfig.publicKey);
-  const { key, baseNonce } = hpkeKeyScheduleS(hpkeConfig.kemId, suite.kdfId, suite.aeadId, sharedSecret, hpkeInfo);
-
-  const payload = hpkeSeal(key, baseNonce, outerCHAAD, innerCHBody, suite.aeadId);
-
-  const extensionData = buildECHOuterExtData(suite.kdfId, suite.aeadId, hpkeConfig.configId, enc, payload);
-
-  return { extensionData, enc, kdfId: suite.kdfId, aeadId: suite.aeadId, configId: hpkeConfig.configId };
+  /**
+   * Encrypt an encoded inner ClientHello.
+   *
+   * @param {Buffer} aad - Outer ClientHello without the handshake header, with zeros in place of the payload.
+   * @param {Buffer} plaintext - Encoded and padded inner ClientHello.
+   * @returns {Buffer} Ciphertext followed by the tag.
+   */
+  seal(aad: Buffer, plaintext: Buffer): Buffer {
+    const nonce = Buffer.from(this.baseNonce);
+    nonce.writeUInt32BE((nonce.readUInt32BE(8) ^ this.sequence++) >>> 0, 8);
+    const cipher = createCipheriv(this.algorithm as CipherGCMTypes, this.key, nonce, { authTagLength: ECH_TAG_LENGTH });
+    cipher.setAAD(aad);
+    return Buffer.concat([cipher.update(plaintext), cipher.final(), cipher.getAuthTag()]);
+  }
 }
 
 /**

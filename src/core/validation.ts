@@ -10,6 +10,9 @@ const HEADER_NAME_RE = /^[!#$%&'*+\-.0-9A-Za-z^_`|~]+$/;
 
 const HEADER_VALUE_FORBIDDEN_RE = /[\x00-\x08\x0a-\x1f\x7f]/;
 
+/** Headers are sent as Latin-1, which keeps only the low byte of these characters. That byte can be a line break. */
+const HEADER_VALUE_NOT_LATIN1_RE = /[^\x00-\xff]/;
+
 /** Maximum URL length to prevent resource exhaustion. */
 const MAX_URL_LENGTH = 65535;
 
@@ -48,9 +51,7 @@ export function isPrivateIP(ip: string): boolean {
   }
 
   if (net.isIPv6(ip)) {
-    let normalized = ip.toLowerCase();
-    const zone = normalized.indexOf("%");
-    if (zone !== -1) normalized = normalized.slice(0, zone);
+    const normalized = new URL(`http://[${ip.split("%")[0]}]/`).hostname.slice(1, -1);
 
     if (normalized === "::1") return true;
     if (normalized === "::") return true;
@@ -59,9 +60,12 @@ export function isPrivateIP(ip: string): boolean {
     if (normalized.startsWith("fc") || normalized.startsWith("fd")) return true;
     if (normalized.startsWith("64:ff9b:")) return true;
     if (normalized.startsWith("2002:")) return true;
-    if (normalized.startsWith("::ffff:") || normalized.startsWith("::")) {
-      const inner = normalized.slice(normalized.lastIndexOf(":") + 1);
-      if (net.isIPv4(inner)) return isPrivateIP(inner);
+    /** The last 32 bits of an IPv4-mapped (::ffff:a:b) or IPv4-compatible (::a:b) address. */
+    const embedded = /^::(?:ffff:(?=.+:))?(?:([0-9a-f]+):)?([0-9a-f]+)$/.exec(normalized);
+    if (embedded) {
+      const high = parseInt(embedded[1] ?? "0", 16);
+      const low = parseInt(embedded[2]!, 16);
+      return isPrivateIP([high >> 8, high & 0xff, low >> 8, low & 0xff].join("."));
     }
     return false;
   }
@@ -121,7 +125,7 @@ export function validateHeaderName(name: string): void {
 }
 
 /**
- * Validates that a header value does not contain forbidden control characters.
+ * Validates that a header value does not contain forbidden control characters or characters above U+00FF.
  *
  * @param {string} name - The header name (used in the error message).
  * @param {string} value - The header value to validate.
@@ -131,6 +135,28 @@ export function validateHeaderValue(name: string, value: string): void {
   if (HEADER_VALUE_FORBIDDEN_RE.test(value)) {
     fail(`HTTP header "${name}" contains forbidden control characters`);
   }
+  if (HEADER_VALUE_NOT_LATIN1_RE.test(value)) {
+    fail(`HTTP header "${name}" contains characters outside Latin-1`);
+  }
+}
+
+/**
+ * Validates headers and converts their names to lower case.
+ *
+ * @param {...(Record<string, string> | undefined)} sources - Header maps. If a name occurs again, the last value wins.
+ * @returns {Record<string, string>} New header map.
+ * @throws {NLcURLError} If a name or a value is invalid.
+ */
+export function normalizeHeaders(...sources: Array<Record<string, string> | undefined>): Record<string, string> {
+  const headers: Record<string, string> = {};
+  for (const source of sources) {
+    for (const [name, value] of Object.entries(source ?? {})) {
+      validateHeaderName(name);
+      validateHeaderValue(name, value);
+      headers[name.toLowerCase()] = value;
+    }
+  }
+  return headers;
 }
 
 function fail(message: string): never {

@@ -1,6 +1,6 @@
 import type { RetryConfig } from "../core/request.js";
 import { NLcURLResponse } from "../core/response.js";
-import { AbortError, TLSError, TimeoutError, ConnectionError, ProtocolError } from "../core/errors.js";
+import { AbortError, NLcURLError, TLSError, TimeoutError, ConnectionError, ProtocolError } from "../core/errors.js";
 import { type Logger, getDefaultLogger } from "../utils/logger.js";
 import { getRetryAfterMs } from "./retry-after.js";
 
@@ -24,7 +24,7 @@ function shouldRetryDefault(error: Error | null, statusCode?: number): boolean {
 }
 
 /**
- * Execute a request function with configurable retry logic.
+ * Execute a request function with configurable retry logic. An abort and an invalid request are never tried again.
  *
  * @param {RetryConfig|undefined} config - Retry configuration.
  * @param {(ctx: RetryContext) => Promise<NLcURLResponse>} execute - Function that performs the request attempt.
@@ -55,6 +55,7 @@ export async function withRetry(config: RetryConfig | undefined, execute: (ctx: 
       const response = await execute({ attempt, lastError, lastResponse });
 
       if (attempt < count && retryOn(null, response.status)) {
+        response.body?.destroy();
         const retryAfterMs = getRetryAfterMs(response.headers);
         if (retryAfterMs !== undefined && retryAfterMs > 0) {
           const cappedDelay = Math.min(retryAfterMs, 300_000);
@@ -67,7 +68,7 @@ export async function withRetry(config: RetryConfig | undefined, execute: (ctx: 
 
       return response;
     } catch (err) {
-      if (err instanceof AbortError) throw err;
+      if (err instanceof AbortError || (err instanceof NLcURLError && err.code === "ERR_VALIDATION")) throw err;
 
       const error = err instanceof Error ? err : new Error(String(err));
       if (attempt < count && retryOn(error)) {

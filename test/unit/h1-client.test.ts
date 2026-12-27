@@ -168,6 +168,19 @@ describe("HTTP/1.1 client when the connection closes", () => {
   });
 });
 
+describe("HTTP/1.1 upload that the server does not read", () => {
+  for (const [name, send] of [
+    ["buffered", sendH1Request],
+    ["streamed", sendH1StreamingRequest],
+  ] as const) {
+    it(`ends with the timeout or the signal of a ${name} request`, { timeout: 2000 }, async () => {
+      const stalled = () => new Duplex({ read() {}, write() {} });
+      await assert.rejects(send(stalled(), { ...request, timeout: 20 }), { name: "TimeoutError" });
+      await assert.rejects(send(stalled(), { ...request, signal: AbortSignal.timeout(20) }), { name: "AbortError" });
+    });
+  }
+});
+
 describe("HTTP/1.1 streamed body with a timeout", () => {
   /** Send a request whose body takes 200 ms after the headers. */
   async function sendSlow(t: TestContext, timeout: NLcURLRequest["timeout"]): Promise<Buffer> {

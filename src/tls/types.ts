@@ -35,10 +35,14 @@ export interface TLSConnectOptions {
   pfx?: string | Buffer;
   /** Custom certificate authority chain. */
   ca?: string | Buffer | Array<string | Buffer>;
-  /** ECH config list for Encrypted Client Hello. */
+  /** ECH config list for Encrypted Client Hello. Only the stealth engine uses it. */
   echConfigList?: Buffer;
   /** Expected SPKI pin(s) for public-key pinning. */
   pinnedPublicKey?: string | string[];
+  /** Certificate Revocation List(s). The stealth engine refuses this option. */
+  crl?: TLSOptions["crl"];
+  /** Key of the request options that decide about connection reuse. Session tickets are only used for the same key. */
+  transportKey?: string;
 }
 
 /** Metadata about a completed TLS connection. */

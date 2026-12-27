@@ -1,12 +1,13 @@
 import { EventEmitter } from "node:events";
 import type { Duplex } from "node:stream";
 import type { BrowserProfile } from "../fingerprints/types.js";
-import type { ITLSEngine, TLSConnectOptions } from "../tls/types.js";
+import type { ITLSEngine, TLSConnectOptions, TLSOptions } from "../tls/types.js";
 import { NodeTLSEngine } from "../tls/node-engine.js";
 import { StealthTLSEngine } from "../tls/stealth/engine.js";
 import { getProfile } from "../fingerprints/database.js";
 import { NLcURLError, AbortError, ConnectionError } from "../core/errors.js";
 import { validateWebSocketUrl } from "../core/validation.js";
+import { bareHost, certificateHost } from "../utils/url.js";
 import { encodeFrame, FrameParser, Opcode, WebSocketProtocolError, generateWebSocketKey, computeAcceptKey, type WebSocketFrame } from "./frame.js";
 import { buildDeflateOffer, parseDeflateResponse, PerMessageDeflate } from "./permessage-deflate.js";
 
@@ -22,6 +23,8 @@ export interface WebSocketOptions {
   protocols?: string[];
   /** Skip TLS certificate verification. */
   insecure?: boolean;
+  /** Certificate revocation lists for `wss://`. The stealth engine refuses them. */
+  tls?: Pick<TLSOptions, "crl">;
   /** Connection timeout in milliseconds. */
   timeout?: number;
   /** Enable per-message deflate compression. */
@@ -85,6 +88,7 @@ export class WebSocketClient extends EventEmitter {
   /** Frames wait while a message is being decompressed, so that events keep the order of the frames. */
   private decompressing = false;
   private readonly connectAbort = new AbortController();
+  private closeReported = false;
 
   /**
    * Create a new WebSocket connection.
@@ -101,9 +105,9 @@ export class WebSocketClient extends EventEmitter {
       this.socket?.destroy();
       this.state = "closed";
       if (this.connectAbort.signal.aborted) {
-        this.emit("close", 1006, "Closed before the connection was established");
+        this.reportClose(1006, "Closed before the connection was established");
       } else {
-        this.emit("error", err);
+        this.reportLoss(err, "Connection failed");
       }
     });
   }
@@ -196,7 +200,20 @@ export class WebSocketClient extends EventEmitter {
     if (wasOpen) this.sendClose(err.closeCode, err.message);
     this.finish();
     if (wasOpen) setImmediate(() => this.emit("error", err));
-    setImmediate(() => this.emit("close", err.closeCode, err.message));
+    setImmediate(() => this.reportClose(err.closeCode, err.message));
+  }
+
+  /** Emit "close", but only once for each client. */
+  private reportClose(code: number, reason: string): void {
+    if (this.closeReported) return;
+    this.closeReported = true;
+    this.emit("close", code, reason);
+  }
+
+  /** Emit "error" and then "close", also when an error listener throws. */
+  private reportLoss(err: Error, reason: string): void {
+    setImmediate(() => this.reportClose(1006, reason));
+    this.emit("error", err);
   }
 
   /** Release the connection. No event of the server is reported after this. */
@@ -216,7 +233,7 @@ export class WebSocketClient extends EventEmitter {
     const parsed = new URL(url);
     const isSecure = parsed.protocol === "wss:";
     const port = parsed.port ? parseInt(parsed.port, 10) : isSecure ? 443 : 80;
-    const host = parsed.hostname;
+    const host = bareHost(parsed.hostname);
 
     const profile: BrowserProfile | undefined = options.impersonate ? (getProfile(options.impersonate) ?? undefined) : undefined;
 
@@ -229,11 +246,12 @@ export class WebSocketClient extends EventEmitter {
       const tlsOpts: TLSConnectOptions = {
         host,
         port,
-        servername: host,
+        servername: certificateHost(host),
         insecure: options.insecure ?? false,
         alpnProtocols: ["http/1.1"],
         timeout: options.timeout,
         signal,
+        crl: options.tls?.crl,
       };
 
       const tlsSocket = await engine.connect(tlsOpts, profile);
@@ -280,14 +298,16 @@ export class WebSocketClient extends EventEmitter {
     transport.on("close", () => this.onTransportEnd());
 
     this.drainBufferedFrames();
+    if (transport.destroyed) this.onTransportEnd();
+    else transport.resume();
   }
 
   private onTransportEnd(): void {
     if (this.state === "closed" || this.decompressing) return;
-    const err = this.socket!.errored;
+    const err = this.state === "open" ? this.socket!.errored : null;
     this.finish();
-    if (err) this.emit("error", err);
-    else this.emit("close", 1006, "Connection lost");
+    if (err) this.reportLoss(err, "Connection lost");
+    else this.reportClose(1006, "Connection lost");
   }
 
   private performUpgrade(socket: Duplex, url: URL, options: WebSocketOptions): Promise<void> {
@@ -388,6 +408,8 @@ export class WebSocketClient extends EventEmitter {
           }
         }
 
+        socket.pause();
+
         const remaining = responseData.subarray(headerEnd + 4);
         if (remaining.length > 0) {
           this.parser.push(remaining);
@@ -401,16 +423,19 @@ export class WebSocketClient extends EventEmitter {
         reject(err);
       };
 
+      const onClose = () => onError(new NLcURLError("The server closed the connection during the WebSocket upgrade", "ERR_WS_UPGRADE"));
       const onAbort = () => onError(new AbortError());
 
       const cleanup = () => {
         if (upgradeTimer) clearTimeout(upgradeTimer);
         socket.removeListener("data", onData);
         socket.removeListener("error", onError);
+        socket.removeListener("close", onClose);
       };
 
       socket.on("data", onData);
       socket.on("error", onError);
+      socket.on("close", onClose);
       this.connectAbort.signal.addEventListener("abort", onAbort, { once: true });
     });
   }
@@ -516,7 +541,7 @@ export class WebSocketClient extends EventEmitter {
         }
 
         this.finish();
-        this.emit("close", code, reason);
+        this.reportClose(code, reason);
         break;
       }
 

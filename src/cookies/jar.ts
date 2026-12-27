@@ -1,3 +1,4 @@
+import * as net from "node:net";
 import { parseSetCookie, serializeCookies, type Cookie } from "./parser.js";
 
 const DEFAULT_MAX_COOKIES = 3000;
@@ -8,6 +9,26 @@ const MAX_SET_COOKIE_PER_RESPONSE = 50;
 const MAX_COOKIE_HEADER_LENGTH = 8190;
 /** Maximum cookies to include in a single request. */
 const MAX_COOKIES_PER_REQUEST = 150;
+
+/**
+ * Convert the host of a cookie file row to the form that `URL.hostname` has.
+ *
+ * @param {string} host - Host without a leading dot. An IPv6 address may have brackets.
+ * @returns {string | null} The host, or `null` for a name without a dot other than localhost.
+ */
+function parseFileHost(host: string): string | null {
+  const address = host.replace(/^\[(.*)\]$/, "$1");
+  if (net.isIPv6(address) && !address.includes("%")) return new URL(`http://[${address}]/`).hostname;
+  return host.includes(".") || host === "localhost" ? host : null;
+}
+
+/** Prefix that curl puts before the host of an HttpOnly cookie. The row looks like a comment, but it is a cookie. */
+const HTTP_ONLY_PREFIX = "#HttpOnly_";
+
+/** Whether a flag of a cookie file row is TRUE, in any letter case. As in curl, every other value means FALSE. */
+function isTrue(flag: string | undefined): boolean {
+  return flag?.trim().toUpperCase() === "TRUE";
+}
 
 /**
  * Configuration options for the cookie jar.
@@ -157,13 +178,15 @@ export class CookieJar {
   /**
    * Serializes all cookies to Netscape cookie file format.
    *
+   * A host-only cookie gets the bare host and the subdomain flag FALSE. A domain cookie gets a leading dot and TRUE.
+   *
    * @returns {string} The cookie file content.
    */
   toNetscapeString(): string {
     const lines = ["# Netscape HTTP Cookie File"];
     for (const c of this.cookies) {
-      const domain = c.domain.startsWith(".") ? c.domain : "." + c.domain;
-      const includeSubdomains = domain.startsWith(".") ? "TRUE" : "FALSE";
+      const domain = c.hostOnly ? c.domain : "." + c.domain;
+      const includeSubdomains = c.hostOnly ? "FALSE" : "TRUE";
       const path = c.path || "/";
       const secure = c.secure ? "TRUE" : "FALSE";
       const httpOnly = c.httpOnly ? "TRUE" : "FALSE";
@@ -185,7 +208,9 @@ export class CookieJar {
    * Loads cookies from a Netscape cookie file format string.
    *
    * Performs validation including: prefix checks (__Host- / __Secure-),
-   * expiry capping, and basic domain sanity checks.
+   * expiry capping, and basic domain sanity checks. The subdomain flag alone
+   * decides the scope: only TRUE, in any letter case, includes subdomains.
+   * A __Host- cookie is always host-only, because version 0.16 wrote it with a leading dot and TRUE. HttpOnly rows of curl are loaded too.
    *
    * @param {string} content - The cookie file content.
    */
@@ -194,20 +219,21 @@ export class CookieJar {
     const maxExpiry = now + CookieJar.MAX_EXPIRY_DAYS * 24 * 60 * 60 * 1000;
 
     for (const line of content.split("\n")) {
-      const trimmed = line.trim();
-      if (!trimmed || trimmed.startsWith("#")) continue;
-      const parts = trimmed.split("\t");
+      const row = line.trimStart().replace(/[^\S\t]+$/, "");
+      const httpOnlyRow = row.startsWith(HTTP_ONLY_PREFIX);
+      if (!row || (row.startsWith("#") && !httpOnlyRow)) continue;
+      const parts = (httpOnlyRow ? row.slice(HTTP_ONLY_PREFIX.length) : row).split("\t");
       if (parts.length < 7) continue;
-      const [domain, , path, secure, expires, name, value] = parts;
-      const httpOnlyField = parts[7];
+      const [domain, includeSubdomains, path, secure, expires, name, value] = parts;
+      const hostOnly = !isTrue(includeSubdomains) || name!.startsWith("__Host-");
 
-      const cleanDomain = domain!.startsWith(".") ? domain!.slice(1) : domain!;
-      if (!cleanDomain || (!cleanDomain.includes(".") && cleanDomain !== "localhost")) continue;
+      const cleanDomain = parseFileHost((domain!.startsWith(".") ? domain!.slice(1) : domain!).toLowerCase());
+      if (!cleanDomain) continue;
 
-      const isSecure = secure === "TRUE";
+      const isSecure = isTrue(secure);
 
       if (name!.startsWith("__Host-")) {
-        if (!isSecure || path !== "/" || domain!.startsWith(".")) continue;
+        if (!isSecure || path !== "/") continue;
       } else if (name!.startsWith("__Secure-")) {
         if (!isSecure) continue;
       }
@@ -216,9 +242,10 @@ export class CookieJar {
         name: name!,
         value: value!,
         domain: cleanDomain,
+        hostOnly,
         path: path!,
         secure: isSecure,
-        httpOnly: httpOnlyField === "TRUE",
+        httpOnly: httpOnlyRow || isTrue(parts[7]),
         sameSite: undefined,
         createdAt: now,
         lastAccessedAt: now,
@@ -360,7 +387,7 @@ export class CookieJar {
     if (cookie.expires && now > cookie.expires.getTime()) return false;
 
     const host = hostLower ?? url.hostname.toLowerCase();
-    if (!this.domainMatches(host, cookie.domain)) return false;
+    if (cookie.hostOnly ? host !== cookie.domain : !this.domainMatches(host, cookie.domain)) return false;
 
     if (!this.pathMatches(url.pathname, cookie.path)) return false;
 

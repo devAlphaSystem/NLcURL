@@ -106,17 +106,22 @@ for (const [name, config] of setups) {
   });
 }
 
-describe("Integration: connections above the limit per origin", () => {
+describe("Integration: connections at the limit per origin", () => {
   it("keeps an open HTTP/2 stream while six HTTP/1.1 requests run", { timeout: 2000 }, async (t) => {
     const streamed: http2.Http2ServerResponse[] = [];
-    const waiting: http2.Http2ServerResponse[] = [];
+    let open = 0;
+    let mostOpen = 0;
     const server = http2.createSecureServer({ ...cert, allowHTTP1: true }, (req, res) => {
       if (req.url === "/stream") {
         streamed.push(res);
         res.write("first ");
-      } else if (waiting.push(res) === 6) {
-        for (const response of waiting) response.end("ok");
+      } else {
+        setTimeout(() => res.end("ok"), 20);
       }
+    });
+    server.on("connection", (socket) => {
+      mostOpen = Math.max(mostOpen, ++open);
+      socket.on("close", () => open--);
     });
     const url = `https://localhost:${await listen(t, server)}`;
     const session = createSession(t, {});
@@ -127,6 +132,7 @@ describe("Integration: connections above the limit per origin", () => {
       answers.map((answer) => answer.text()),
       Array(6).fill("ok"),
     );
+    assert.equal(mostOpen, 6);
     streamed[0]!.end("last");
     assert.equal(await text(body!), "first last");
   });

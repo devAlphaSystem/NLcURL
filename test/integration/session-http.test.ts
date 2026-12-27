@@ -1,5 +1,6 @@
 import { describe, it, type TestContext } from "node:test";
 import { strict as assert } from "node:assert";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import * as http from "node:http";
 import * as http2 from "node:http2";
@@ -8,7 +9,7 @@ import type { AddressInfo } from "node:net";
 import { text } from "node:stream/consumers";
 import { gunzipSync, gzipSync } from "node:zlib";
 
-import { NLcURLSession } from "../../src/core/session.js";
+import { NLcURLSession, type RequestOptions } from "../../src/core/session.js";
 import type { NLcURLSessionConfig } from "../../src/core/request.js";
 import { createSelfSignedCert } from "../helpers/self-signed.js";
 
@@ -103,6 +104,84 @@ describe("Integration: session throwOnError with the cache", () => {
   });
 });
 
+describe("Integration: session cache mode", () => {
+  it("applies only-if-cached of the session to each request without its own mode", { timeout: 2000 }, async (t) => {
+    const { session, requests } = await setup(t, cacheable, { cacheConfig: { mode: "only-if-cached" } });
+    assert.equal((await session.get("page")).status, 504);
+    assert.deepEqual(requests, []);
+    assert.equal((await session.get("page", { cache: "default" })).text(), "ok");
+    const cached = await session.get("page");
+    assert.deepEqual([cached.status, cached.text(), requests], [200, "ok", ["GET /page"]]);
+  });
+});
+
+describe("Integration: a URL that an interceptor changes", () => {
+  it("is resolved against the base URL and does not get the params again", { timeout: 2000 }, async (t) => {
+    const { session, requests } = await setup(t, (_req, res) => void res.end());
+    let seen: string | undefined;
+    session.onRequest((req) => {
+      seen = req.url;
+      return { ...req, url: "other?b=2" };
+    });
+    const { url } = await session.get("start", { params: { a: 1 } });
+    assert.equal(new URL(seen!).search, "?a=1");
+    assert.equal(new URL(url).pathname, "/other");
+    assert.deepEqual(requests, ["GET /other?b=2"]);
+  });
+
+  it("is refused for a dangerous port before anything connects", { timeout: 2000 }, async (t) => {
+    let connections = 0;
+    const proxy = net.createServer((socket) => {
+      connections++;
+      socket.destroy();
+    });
+    proxy.listen(0, "127.0.0.1");
+    await once(proxy, "listening");
+    t.after(() => proxy.close());
+    const { session } = await setup(t, (_req, res) => void res.end(), { blockDangerousPorts: true, proxy: `http://127.0.0.1:${(proxy.address() as AddressInfo).port}` });
+    session.onRequest((req) => ({ ...req, url: "http://localhost:22/" }));
+    await assert.rejects(session.get("start"), { code: "ERR_VALIDATION", message: "Request to dangerous port 22 is blocked" });
+    assert.equal(connections, 0);
+  });
+});
+
+describe("Integration: session digest authentication after a redirect", () => {
+  const challenge = { "www-authenticate": 'Digest realm="r", nonce="n", qop="auth"' };
+  const auth = { type: "digest", username: "u", password: "p" } as const;
+
+  for (const [method, status, data] of [
+    ["GET", 302, ""],
+    ["POST", 307, "payload"],
+  ] as const) {
+    it(`answers the challenge for the URL that sent it after a ${method} with status ${status}`, { timeout: 2000 }, async (t) => {
+      const answers: string[] = [];
+      const bodies: string[] = [];
+      const { session, requests } = await setup(t, (req, res, body) => {
+        bodies.push(body.toString());
+        if (req.url === "/start") res.writeHead(status, { location: "/protected" });
+        else if (req.headers.authorization) answers.push(req.headers.authorization);
+        else res.writeHead(401, challenge);
+        res.end();
+      });
+      const response = await session.request({ url: "start", method, auth, ...(data ? { body: data } : {}) });
+      assert.deepEqual([response.status, response.redirectCount], [200, 1]);
+      assert.deepEqual(requests, [`${method} /start`, `${method} /protected`, `${method} /protected`]);
+      assert.deepEqual(bodies, [data, data, data]);
+      const field = (name: string) => new RegExp(`${name}="?([^",]+)`).exec(answers[0]!)![1];
+      const md5 = (data: string) => createHash("md5").update(data).digest("hex");
+      assert.equal(field(" uri"), "/protected");
+      assert.equal(field(" response"), md5(`${md5("u:r:p")}:n:${field(" nc")}:${field(" cnonce")}:auth:${md5(`${method}:/protected`)}`));
+    });
+  }
+
+  it("does not answer the challenge of another origin", { timeout: 2000 }, async (t) => {
+    const other = await setup(t, (_req, res) => void res.writeHead(401, challenge).end());
+    const { session, requests } = await setup(t, (_req, res) => void res.writeHead(302, { location: other.base }).end());
+    assert.equal((await session.get("start", { auth })).status, 401);
+    assert.deepEqual([requests, other.requests], [["GET /start"], ["GET /"]]);
+  });
+});
+
 describe("Integration: session baseURL", () => {
   it("prefers the request baseURL over the session baseURL", { timeout: 2000 }, async (t) => {
     const { session, base, requests } = await setup(t, (_req, res) => res.end());
@@ -110,6 +189,54 @@ describe("Integration: session baseURL", () => {
     await session.get("x");
     assert.deepEqual(requests, ["GET /request/x", "GET /x"]);
   });
+});
+
+describe("Integration: a request with an invalid URL", () => {
+  for (const [name, url] of [
+    ["null", null],
+    ["a number", 5],
+    ["an incomplete address", "http://["],
+  ] as Array<[string, string]>) {
+    it(`is refused for ${name}, also with params`, { timeout: 2000 }, async (t) => {
+      const { session, requests } = await setup(t, (_req, res) => void res.end());
+      await assert.rejects(session.get(url, { params: { a: 1 } }), { name: "NLcURLError", code: "ERR_VALIDATION" });
+      assert.deepEqual(requests, []);
+    });
+  }
+});
+
+describe("Integration: a redirect to a URL with credentials", () => {
+  it("is followed without them, and its response can be cached", { timeout: 2000 }, async (t) => {
+    const { session, base, requests } = await setup(
+      t,
+      (req, res, body) => {
+        if (req.url === "/end") return cacheable(req, res, body);
+        res.writeHead(302, { location: `${base.replace("//", "//user:pass@")}end` }).end();
+      },
+      { cacheConfig: {} },
+    );
+    const { status, url } = await session.get("start");
+    assert.deepEqual([status, url], [200, `${base}end`]);
+    assert.equal((await session.get("end")).text(), "ok");
+    assert.deepEqual(requests, ["GET /start", "GET /end"]);
+  });
+});
+
+describe("Integration: a private address in baseURL", () => {
+  for (const [flagOn, config, options] of [
+    ["session", { blockPrivateIPs: true }, {}],
+    ["request", {}, { blockPrivateIPs: true }],
+  ] as const) {
+    for (const baseOn of ["session", "request"]) {
+      it(`of the ${baseOn} is refused with blockPrivateIPs on the ${flagOn}`, { timeout: 2000 }, async (t) => {
+        const { base, requests } = await setup(t, (_req, res) => void res.end());
+        const session = new NLcURLSession({ ...config, ...(baseOn === "session" ? { baseURL: base } : {}) });
+        t.after(() => session.close());
+        await assert.rejects(session.get("page", { ...options, ...(baseOn === "request" ? { baseURL: base } : {}) }), { code: "ERR_VALIDATION", message: "Request to private/reserved IP address 127.0.0.1 is blocked" });
+        assert.deepEqual(requests, []);
+      });
+    }
+  }
 });
 
 describe("Integration: session redirects to a visited URL", () => {
@@ -144,6 +271,86 @@ describe("Integration: session redirects to a visited URL", () => {
     await assert.rejects(session.get("loop", { maxRedirects: 3 }), { code: "ERR_MAX_REDIRECTS" });
     assert.equal(requests.length, 4);
   });
+});
+
+describe("Integration: session cookies and credentials on redirects", () => {
+  /** Record the headers of each request, and redirect each path in the map to its target. */
+  function redirecting(seen: Record<string, http.IncomingHttpHeaders>, targets: Record<string, { status?: number; location: string; cookies?: string[] }>): Handler {
+    return (req, res) => {
+      seen[req.url!] = req.headers;
+      const target = targets[req.url!];
+      if (target) res.writeHead(target.status ?? 302, { location: target.location, ...(target.cookies && { "set-cookie": target.cookies }) });
+      res.end();
+    };
+  }
+  const cookiesOf = (seen: Record<string, http.IncomingHttpHeaders>) => Object.fromEntries(Object.entries(seen).map(([path, headers]) => [path, headers.cookie]));
+
+  it("send the caller's cookies again on the same origin, with the jar cookies that match each URL", { timeout: 2000 }, async (t) => {
+    const seen: Record<string, http.IncomingHttpHeaders> = {};
+    const { session } = await setup(
+      t,
+      redirecting(seen, {
+        "/start": { location: "/app/one", cookies: ["sid=1; Path=/app", "theme=light; Path=/"] },
+        "/app/one": { location: "/app/two", cookies: ["sid=2; Path=/app"] },
+        "/app/two": { location: "/end" },
+      }),
+    );
+    await session.get("start", { headers: { cookie: "caller=a=b; theme=dark" } });
+    assert.deepEqual(cookiesOf(seen), {
+      "/start": "caller=a=b; theme=dark",
+      "/app/one": "caller=a=b; theme=dark; sid=1",
+      "/app/two": "caller=a=b; theme=dark; sid=2",
+      "/end": "caller=a=b; theme=dark",
+    });
+    const stored = session.getCookies()!.all({ includeHttpOnly: true });
+    assert.deepEqual(stored.map(({ name, value }) => `${name}=${value}`).sort(), ["sid=2", "theme=light"]);
+  });
+
+  it("show an interceptor only the caller's cookies, send its value instead of the jar value, and each jar cookie only on its path", { timeout: 2000 }, async (t) => {
+    const seen: Record<string, http.IncomingHttpHeaders> = {};
+    const { session, base } = await setup(t, redirecting(seen, { "/app/start": { location: "/end" } }));
+    const stored = ["theme=light; Path=/", "twice=app; Path=/app", "same=1; Path=/app", "twice=root; Path=/"];
+    session.getCookies()!.setCookies(
+      {},
+      new URL(base),
+      stored.map((cookie) => ["set-cookie", cookie]),
+    );
+    let visible: string | undefined;
+    session.onRequest((req) => {
+      visible = req.headers!["cookie"];
+      return { ...req, headers: { ...req.headers, Cookie: `${visible}; theme=dark; same=1` } };
+    });
+    await session.get("app/start", { headers: { cookie: "caller=1" } });
+    assert.equal(visible, "caller=1");
+    assert.deepEqual(cookiesOf(seen), { "/app/start": "caller=1; theme=dark; same=1; twice=app; twice=root", "/end": "caller=1; theme=dark; same=1; twice=root" });
+  });
+
+  it("send no caller cookie or XSRF header to another port, or back to the first one", { timeout: 2000 }, async (t) => {
+    const seenA: Record<string, http.IncomingHttpHeaders> = {};
+    const seenB: Record<string, http.IncomingHttpHeaders> = {};
+    const targets = { "/one": { location: "/two" }, "/two": { location: "" } };
+    const b = await setup(t, redirecting(seenB, targets));
+    const { session, base } = await setup(t, redirecting(seenA, { "/start": { location: `${b.base}one` } }), { cookieJar: false });
+    targets["/two"].location = `${base}end`;
+    await session.get("start", { headers: { cookie: "caller=1", "x-xsrf-token": "token" } });
+    const credentials = ({ cookie, "x-xsrf-token": xsrf }: http.IncomingHttpHeaders) => [cookie, xsrf];
+    assert.deepEqual(credentials(seenA["/start"]!), ["caller=1", "token"]);
+    assert.deepEqual([seenB["/one"]!, seenB["/two"]!, seenA["/end"]!].map(credentials), Array(3).fill([undefined, undefined]));
+  });
+
+  for (const status of [302, 307]) {
+    it(`send no credentials that an interceptor adds in any letter case to another origin after a ${status}`, { timeout: 2000 }, async (t) => {
+      const seenA: Record<string, http.IncomingHttpHeaders> = {};
+      const seenB: Record<string, http.IncomingHttpHeaders> = {};
+      const b = await setup(t, redirecting(seenB, {}));
+      const { session } = await setup(t, redirecting(seenA, { "/start": { status, location: `${b.base}end` } }));
+      session.onRequest((req) => ({ ...req, headers: { ...req.headers, Authorization: "Bearer a", "PROXY-Authorization": "Basic b", Cookie: "c=1", "X-Control": "kept" } }));
+      await session.get("start");
+      const picked = ({ authorization, "proxy-authorization": proxy, cookie, "x-control": control }: http.IncomingHttpHeaders) => [authorization, proxy, cookie, control];
+      assert.deepEqual(picked(seenA["/start"]!), ["Bearer a", "Basic b", "c=1", "kept"]);
+      assert.deepEqual(picked(seenB["/end"]!), [undefined, undefined, undefined, "kept"]);
+    });
+  }
 });
 
 describe("Integration: session cache invalidation", () => {
@@ -395,7 +602,18 @@ describe("Integration: session cache with redirects", () => {
   });
 });
 
-describe("Integration: session proxy for redirect targets", () => {
+describe("Integration: session proxy", () => {
+  /** Use only these proxy variables until the test ends. */
+  function setProxyEnv(t: TestContext, variables: Record<string, string>): void {
+    const saved = { ...process.env };
+    t.after(() => {
+      for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
+      Object.assign(process.env, saved);
+    });
+    for (const key of Object.keys(process.env)) if (/^(https?|all|no)_proxy$/i.test(key)) delete process.env[key];
+    Object.assign(process.env, variables);
+  }
+
   /** Start a CONNECT proxy that sends every host to 127.0.0.1 and records the host names. */
   async function startProxy(t: TestContext): Promise<{ url: string; hosts: string[] }> {
     const hosts: string[] = [];
@@ -420,9 +638,9 @@ describe("Integration: session proxy for redirect targets", () => {
   }
 
   for (const [name, from, to, useOption, expected] of [
-    ["goes direct to a NO_PROXY host", "localhost", "127.0.0.1", false, ["localhost"]],
-    ["uses the proxy after a NO_PROXY host", "127.0.0.1", "localhost", false, ["localhost"]],
-    ["keeps the proxy option for every host", "localhost", "127.0.0.1", true, ["localhost", "127.0.0.1"]],
+    ["goes direct to a NO_PROXY host after a redirect", "localhost", "127.0.0.1", false, ["localhost"]],
+    ["is used for a redirect after a NO_PROXY host", "127.0.0.1", "localhost", false, ["localhost"]],
+    ["is the proxy option for every redirect target", "localhost", "127.0.0.1", true, ["localhost", "127.0.0.1"]],
   ] as const) {
     it(name, { timeout: 2000 }, async (t) => {
       const proxy = await startProxy(t);
@@ -430,17 +648,53 @@ describe("Integration: session proxy for redirect targets", () => {
         if (req.url === "/start") res.writeHead(302, { location: `${base.replace("127.0.0.1", to)}end` });
         res.end("end");
       });
-      const saved = { ...process.env };
-      t.after(() => {
-        for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
-        Object.assign(process.env, saved);
-      });
-      for (const key of Object.keys(process.env)) if (/^(https?|all|no)_proxy$/i.test(key)) delete process.env[key];
-      process.env["HTTP_PROXY"] = proxy.url;
-      process.env["NO_PROXY"] = "127.0.0.1";
+      setProxyEnv(t, { HTTP_PROXY: proxy.url, NO_PROXY: "127.0.0.1" });
       const response = await session.get(`${base.replace("127.0.0.1", from)}start`, { dnsFamily: 4, ...(useOption ? { proxy: proxy.url } : {}) });
       assert.equal(response.text(), "end");
       assert.deepEqual(proxy.hosts, expected);
     });
   }
+
+  it("is not used for a NO_PROXY host that an interceptor chooses", { timeout: 2000 }, async (t) => {
+    const proxy = await startProxy(t);
+    const { session, base } = await setup(t, (_req, res) => void res.end("direct"));
+    setProxyEnv(t, { HTTP_PROXY: proxy.url, NO_PROXY: "127.0.0.1" });
+    session.onRequest((req) => ({ ...req, url: base }));
+    assert.equal((await session.get(base.replace("127.0.0.1", "proxied.test"))).text(), "direct");
+    assert.deepEqual(proxy.hosts, []);
+  });
+
+  it("gives a cached redirect target the route that it came over", { timeout: 2000 }, async (t) => {
+    const proxy = await startProxy(t);
+    const { session, base, requests } = await setup(
+      t,
+      (req, res, body) => {
+        if (req.url === "/end") return cacheable(req, res, body);
+        res.writeHead(302, { location: `${base}end`, "cache-control": "no-store" });
+        res.end();
+      },
+      { cacheConfig: {} },
+    );
+    setProxyEnv(t, { HTTP_PROXY: proxy.url, NO_PROXY: "127.0.0.1" });
+    await session.get(`${base.replace("127.0.0.1", "proxied.test")}start`);
+    assert.equal((await session.get("end", { cache: "only-if-cached" })).text(), "ok");
+    assert.equal((await session.get("end", { cache: "only-if-cached", proxy: proxy.url })).status, 504);
+    assert.deepEqual([requests, proxy.hosts], [["GET /start", "GET /end"], ["proxied.test"]]);
+  });
+
+  it("does not share its connections with other proxies, other credentials or direct requests", { timeout: 2000 }, async (t) => {
+    const proxies = [await startProxy(t), await startProxy(t)];
+    let connections = 0;
+    const { session } = await setup(t, (req, res) => {
+      if (req.socket.bytesWritten === 0) connections++;
+      res.end("ok");
+    });
+    const [a, b] = proxies.map(({ url }) => url);
+    const counts = [];
+    for (const options of [{}, { proxy: a }, { proxy: b }, { proxy: b, proxyAuth: ["u", "one"] }, { proxy: b, proxyAuth: ["u", "two"] }, { proxy: b, proxyAuth: ["u", "two"] }, {}] as RequestOptions[]) {
+      assert.equal((await session.get("", options)).text(), "ok");
+      counts.push([connections, ...proxies.map(({ hosts }) => hosts.length)].join());
+    }
+    assert.deepEqual(counts, ["1,0,0", "2,1,0", "3,1,1", "4,1,2", "5,1,3", "5,1,3", "5,1,3"]);
+  });
 });

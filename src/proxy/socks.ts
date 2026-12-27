@@ -1,5 +1,6 @@
 import * as net from "node:net";
 import { ProxyError } from "../core/errors.js";
+import { bareHost } from "../utils/url.js";
 
 /** Configuration for connecting through a SOCKS proxy. */
 export interface SocksProxyOptions {
@@ -15,6 +16,8 @@ export interface SocksProxyOptions {
   password?: string;
   /** Connection timeout in milliseconds. */
   timeout?: number;
+  /** Signal that ends the connection attempt and closes its socket. */
+  signal?: AbortSignal;
   /** IP address family to use (`4` or `6`). */
   family?: 4 | 6;
 }
@@ -28,9 +31,14 @@ export interface SocksProxyOptions {
  * @returns {Promise<net.Socket>} Connected socket tunneled through the SOCKS proxy.
  */
 export async function socksConnect(proxy: SocksProxyOptions, targetHost: string, targetPort: number): Promise<net.Socket> {
-  const socket = await tcpConnect(proxy.host, proxy.port, proxy.timeout, proxy.family);
+  const { signal } = proxy;
+  if (signal?.aborted) throw new ProxyError("SOCKS proxy: aborted");
+  const socket = net.createConnection({ host: proxy.host, port: proxy.port, family: proxy.family });
+  const onAbort = () => socket.destroy(new Error("aborted"));
+  signal?.addEventListener("abort", onAbort, { once: true });
 
   try {
+    await waitForConnect(socket, proxy.timeout);
     if (proxy.version === 5) {
       await socks5Handshake(socket, proxy, targetHost, targetPort);
     } else {
@@ -40,7 +48,28 @@ export async function socksConnect(proxy: SocksProxyOptions, targetHost: string,
   } catch (err) {
     socket.destroy();
     throw err;
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
   }
+}
+
+/** Encode a SOCKS5 target with its address type (RFC 1928 section 5): an IPv6 address as 16 bytes, anything else as a name. */
+function encodeTarget(host: string): Buffer {
+  const address = bareHost(host);
+  if (net.isIPv6(address)) {
+    const [start, end] = new URL(`http://[${address}]/`).hostname
+      .slice(1, -1)
+      .split("::")
+      .map((part) => part.split(":").filter(Boolean));
+    const groups = end ? [...start!, ...Array<string>(8 - start!.length - end.length).fill("0"), ...end] : start!;
+    return Buffer.from(`04${groups.map((group) => group.padStart(4, "0")).join("")}`, "hex");
+  }
+
+  const name = Buffer.from(host, "utf-8");
+  if (name.length > 255) {
+    throw new ProxyError(`SOCKS5 hostname exceeds 255 bytes: ${host.substring(0, 40)}`);
+  }
+  return Buffer.concat([Buffer.from([0x03, name.length]), name]);
 }
 
 async function socks5Handshake(socket: net.Socket, proxy: SocksProxyOptions, host: string, port: number): Promise<void> {
@@ -80,19 +109,9 @@ async function socks5Handshake(socket: net.Socket, proxy: SocksProxyOptions, hos
     throw new ProxyError("SOCKS5 proxy rejected all authentication methods");
   }
 
-  const hostBuf = Buffer.from(host, "utf-8");
-  if (hostBuf.length > 255) {
-    throw new ProxyError(`SOCKS5 hostname exceeds 255 bytes: ${host.substring(0, 40)}`);
-  }
-  const req = Buffer.alloc(4 + 1 + hostBuf.length + 2);
-  req[0] = 0x05;
-  req[1] = 0x01;
-  req[2] = 0x00;
-  req[3] = 0x03;
-  req[4] = hostBuf.length;
-  hostBuf.copy(req, 5);
-  req.writeUInt16BE(port, 5 + hostBuf.length);
-  await socketWrite(socket, req);
+  const portBytes = Buffer.alloc(2);
+  portBytes.writeUInt16BE(port);
+  await socketWrite(socket, Buffer.concat([Buffer.from([0x05, 0x01, 0x00]), encodeTarget(host), portBytes]));
 
   const resp = await socketRead(socket, 4);
   if (resp[0] !== 0x05) {
@@ -145,10 +164,9 @@ async function socks4Connect(socket: net.Socket, host: string, port: number): Pr
   }
 }
 
-function tcpConnect(host: string, port: number, timeout?: number, family?: 4 | 6): Promise<net.Socket> {
+function waitForConnect(socket: net.Socket, timeout?: number): Promise<void> {
   return new Promise((resolve, reject) => {
     let settled = false;
-    const socket = net.createConnection({ host, port, family });
 
     const timeoutMs = timeout ?? 30_000;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -157,7 +175,6 @@ function tcpConnect(host: string, port: number, timeout?: number, family?: 4 | 6
       timer = setTimeout(() => {
         if (!settled) {
           settled = true;
-          socket.destroy();
           reject(new ProxyError("SOCKS proxy connection timed out"));
         }
       }, timeoutMs);
@@ -167,7 +184,7 @@ function tcpConnect(host: string, port: number, timeout?: number, family?: 4 | 6
       if (!settled) {
         settled = true;
         if (timer) clearTimeout(timer);
-        resolve(socket);
+        resolve();
       }
     });
 

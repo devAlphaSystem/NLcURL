@@ -1,4 +1,4 @@
-import { PassThrough, type Duplex, type Readable } from "node:stream";
+import { PassThrough, type Duplex, type Readable, type Transform } from "node:stream";
 import type { Gunzip } from "node:zlib";
 import type { NLcURLRequest } from "../core/request.js";
 import { createDecompressStreams } from "../utils/encoding.js";
@@ -26,6 +26,19 @@ export function responseTimeout(timeout: NLcURLRequest["timeout"]): { ms: number
   if (typeof timeout === "number") return { ms: timeout, coversBody: true };
   if (timeout?.total !== undefined) return { ms: timeout.total, coversBody: true };
   return { ms: timeout?.response ?? 0, coversBody: false };
+}
+
+/**
+ * Take the time that a request has waited off its limit.
+ *
+ * @param {NLcURLRequest["timeout"]} timeout - Timeout of the request.
+ * @param {number} waitedMs - Time in milliseconds that has passed.
+ * @returns {NLcURLRequest["timeout"]} Timeout for the rest of the request. Limits for a single phase stay the same.
+ */
+export function shortenTimeout(timeout: NLcURLRequest["timeout"], waitedMs: number): NLcURLRequest["timeout"] {
+  if (typeof timeout === "number") return Math.max(1, timeout - waitedMs);
+  if (timeout?.total !== undefined) return { ...timeout, total: Math.max(1, timeout.total - waitedMs) };
+  return timeout;
 }
 
 /** Streams that fail only after their last byte. */
@@ -72,6 +85,7 @@ export function createBodyStream(): PassThrough {
 /**
  * Return the stream that the caller reads: the body itself, or its decompressed form.
  * It fails with the same error as the body. A listener that is added after the failure still gets the error.
+ * A body without any byte is empty in every encoding (HEAD, 204, 304 or a length of zero).
  *
  * @param {PassThrough} body - Stream from {@link createBodyStream}. It may have failed already.
  * @param {string | undefined} contentEncoding - Comma-separated encoding list.
@@ -79,15 +93,15 @@ export function createBodyStream(): PassThrough {
  */
 export function readableBody(body: PassThrough, contentEncoding: string | undefined): Readable {
   let source: Duplex = body;
-  for (const decompressor of createDecompressStreams(contentEncoding)) source = decompress(source, decompressor);
+  for (const decompressor of createDecompressStreams(contentEncoding)) source = decompress(source, decompressor, body);
   return source;
 }
 
-/** Pipe a stream into a decompressor, which then fails with the same error as its source. */
-function decompress(source: Duplex, decompressor: Duplex): Duplex {
+/** Pipe a stream into a decompressor, which then fails with the same error as its source. As with the body, its error may have no listener. */
+function decompress(source: Duplex, decompressor: Transform, body: PassThrough): Duplex {
+  decompressor.on("error", ignoreError);
   replayError(decompressor);
   source.once("error", (err) => {
-    decompressor.on("error", ignoreError);
     if (!truncated.has(source)) {
       decompressor.destroy(err);
       return;
@@ -97,5 +111,9 @@ function decompress(source: Duplex, decompressor: Duplex): Duplex {
       decompressor.push(null);
     });
   });
-  return source.pipe(decompressor);
+  source.once("end", () => {
+    if (!body.readableDidRead) decompressor._flush = (callback) => callback();
+    decompressor.end();
+  });
+  return source.pipe(decompressor, { end: false });
 }

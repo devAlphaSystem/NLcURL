@@ -2,9 +2,15 @@ import { describe, it, type TestContext } from "node:test";
 import { strict as assert } from "node:assert";
 import { execFile } from "node:child_process";
 import { once } from "node:events";
+import * as fs from "node:fs";
 import * as http from "node:http";
+import * as https from "node:https";
+import * as net from "node:net";
 import type { AddressInfo } from "node:net";
+import * as os from "node:os";
+import * as path from "node:path";
 import { promisify } from "node:util";
+import { createSelfSignedCert } from "../helpers/self-signed.js";
 
 const run = promisify(execFile);
 
@@ -88,6 +94,89 @@ describe("Integration: CLI message of a failed request", () => {
       await assert.rejects(result, { code: 1, stdout: "", stderr: shown ? /^nlcurl: .+\n$/ : "" });
     });
   }
+});
+
+describe("Integration: CLI URL scheme", () => {
+  it("refuses another scheme before anything connects", async (t) => {
+    let connections = 0;
+    const proxy = net.createServer((socket) => {
+      connections++;
+      socket.destroy();
+    });
+    proxy.listen(0, "127.0.0.1");
+    await once(proxy, "listening");
+    t.after(() => proxy.close());
+    const env = { ...process.env, no_proxy: "", NO_PROXY: "", all_proxy: "", https_proxy: "", http_proxy: "", HTTP_PROXY: "", HTTPS_PROXY: "", ALL_PROXY: `http://127.0.0.1:${(proxy.address() as AddressInfo).port}` };
+    const cli = (...args: string[]) => run(process.execPath, ["--import", "tsx", "src/cli/index.ts", ...args], { timeout: 15000, env });
+    await Promise.all([assert.rejects(cli("-v", "-H", "X-Secret: s", "-d", "secret", "-b", "secret=1", "ftp://host.test/"), { code: 1, stdout: "", stderr: "nlcurl: Unsupported URL protocol: ftp:\n" }), assert.rejects(cli("GOPHER://host.test/"), { code: 1, stdout: "", stderr: "nlcurl: Unsupported URL protocol: gopher:\n" })]);
+    assert.equal(connections, 0);
+    await assert.rejects(cli("host.test"), { code: 1 });
+    assert.equal(connections, 1);
+  });
+
+  it("accepts HTTP:// in capitals, and uses https for a host with a port", async (t) => {
+    const answer: http.RequestListener = (req, res) => void res.writeHead(200, { connection: "close" }).end(req.url);
+    const servers = [http.createServer(answer), https.createServer(createSelfSignedCert(), answer)];
+    const ports = [];
+    for (const server of servers) {
+      server.listen(0, "127.0.0.1");
+      await once(server, "listening");
+      t.after(() => server.close());
+      ports.push((server.address() as AddressInfo).port);
+    }
+    const outputs = await Promise.all([`HTTP://127.0.0.1:${ports[0]}/plain`, `localhost:${ports[1]}/secure`].map((url) => run(process.execPath, ["--import", "tsx", "src/cli/index.ts", "-k", url], { timeout: 15000, env: { ...process.env, NO_PROXY: "*" } })));
+    assert.deepEqual(
+      outputs.map(({ stdout }) => stdout),
+      ["/plain\n", "/secure\n"],
+    );
+  });
+});
+
+describe("Integration: CLI warnings", () => {
+  it("prints nothing to stderr for an https address", async (t) => {
+    const server = https.createServer(createSelfSignedCert(), (_req, res) => {
+      res.setHeader("connection", "close");
+      res.end("ok");
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    t.after(() => {
+      server.close();
+      server.closeAllConnections();
+    });
+    const url = `https://127.0.0.1:${(server.address() as AddressInfo).port}/`;
+    const { stdout, stderr } = await run(process.execPath, ["--import", "tsx", "src/cli/index.ts", "-k", "-s", url], { timeout: 15000, env: { ...process.env, NO_PROXY: "*" } });
+    assert.deepEqual([stdout, stderr], ["ok\n", ""]);
+  });
+});
+
+describe("Integration: CLI cookies", () => {
+  it("sends the cookies of -H and -b again after a redirect on the same origin, and keeps the file cookies of -c to their path", async (t) => {
+    const cookies: Record<string, string | undefined> = {};
+    const encodings: Array<string | string[] | undefined> = [];
+    const server = http.createServer((req, res) => {
+      cookies[req.url!] = req.headers.cookie;
+      encodings.push(req.headers["accept-encoding"]);
+      res.setHeader("connection", "close");
+      if (req.url === "/start") res.writeHead(302, { location: "/end", "set-cookie": "step=B; Path=/start" });
+      res.end();
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "nlcurl-cli-"));
+    t.after(() => {
+      server.close();
+      server.closeAllConnections();
+      fs.rmSync(directory, { recursive: true });
+    });
+    const file = path.join(directory, "cookies.txt");
+    fs.writeFileSync(file, "# Netscape HTTP Cookie File\n127.0.0.1\tfalse\t/start\tFALSE\t0\tstep\tA\n127.0.0.1\tfalse\t/other\tFALSE\t0\tkept\tv\n");
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/start`;
+    await run(process.execPath, ["--import", "tsx", "src/cli/index.ts", "-H", "Cookie: h=1", "-H", "Accept-Encoding: identity", "--compressed", "-b", "caller=1", "-c", file, url], { timeout: 15000, env: { ...process.env, NO_PROXY: "*" } });
+    assert.deepEqual(cookies, { "/start": "h=1; caller=1; step=A", "/end": "h=1; caller=1" });
+    assert.deepEqual(encodings, ["identity", "identity"]);
+    assert.equal(fs.readFileSync(file, "utf8"), "# Netscape HTTP Cookie File\n127.0.0.1\tFALSE\t/start\tFALSE\t0\tstep\tB\tFALSE\n127.0.0.1\tFALSE\t/other\tFALSE\t0\tkept\tv\tFALSE\n");
+  });
 });
 
 describe("Integration: CLI request data", () => {

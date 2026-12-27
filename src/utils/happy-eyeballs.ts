@@ -134,6 +134,7 @@ interface RaceResult {
 }
 
 function raceTcpConnections(addresses: ResolvedAddress[], port: number, timeout?: number, signal?: AbortSignal): Promise<RaceResult> {
+  if (signal?.aborted) return Promise.reject(new Error("Connection aborted"));
   if (addresses.length === 1) {
     return singleConnect(addresses[0]!, port, timeout, signal);
   }
@@ -214,10 +215,6 @@ function raceTcpConnections(addresses: ResolvedAddress[], port: number, timeout?
     }
 
     if (signal) {
-      if (signal.aborted) {
-        reject(new Error("Connection aborted"));
-        return;
-      }
       abortHandler = () => {
         if (!settled) {
           settled = true;
@@ -262,11 +259,6 @@ function singleConnect(entry: ResolvedAddress, port: number, timeout?: number, s
     }
 
     if (signal) {
-      if (signal.aborted) {
-        socket.destroy();
-        reject(new Error("Connection aborted"));
-        return;
-      }
       abortHandler = () => {
         finish(new Error("Connection aborted"));
       };

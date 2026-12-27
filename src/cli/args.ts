@@ -350,3 +350,13 @@ function processLongFlag(flag: string, value: string, result: ParsedArgs): void 
       throw new Error(`Flag ${flag} does not take a value. Use ${flag} alone.`);
   }
 }
+
+/**
+ * Put `https://` before a URL that starts with a host, with or without a port. Every other URL keeps its own scheme.
+ *
+ * @param {string} url - URL from the command line.
+ * @returns {string} URL with a scheme. The scheme may be one that requests do not support.
+ */
+export function withDefaultScheme(url: string): string {
+  return /^(?:\[[^\]]*\]|[^:/?#]*)(?::\d+)?(?:[/?#]|$)/.test(url) ? `https://${url}` : url;
+}

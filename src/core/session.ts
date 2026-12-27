@@ -8,8 +8,9 @@ import { RateLimiter, type RateLimitConfig } from "../middleware/rate-limiter.js
 import { withRetry } from "../middleware/retry.js";
 import { getProfile, type BrowserProfile } from "../fingerprints/database.js";
 import { resolveURL, appendParams } from "../utils/url.js";
+import { snapshotOptions } from "../utils/connection-key.js";
 import { type Logger, getDefaultLogger } from "../utils/logger.js";
-import { validateSessionConfig, validateRequest, validateRateLimitConfig, validateHeaderName, validateHeaderValue, validateUrlSafety } from "./validation.js";
+import { validateSessionConfig, validateRequest, validateRateLimitConfig, normalizeHeaders, validateUrl, validateUrlSafety } from "./validation.js";
 import { resolveEnvProxy } from "../proxy/env-proxy.js";
 import { CacheStore } from "../cache/store.js";
 import { HSTSStore } from "../hsts/store.js";
@@ -21,11 +22,56 @@ import { computeReferrer, parseReferrerPolicy, type ReferrerPolicy } from "../ht
 import { verifyIntegrity } from "../utils/integrity.js";
 
 const MAX_REDIRECTS = 20;
+const DEFAULT_XSRF_HEADER = "X-XSRF-TOKEN";
 
 /**
  * Request options excluding URL, method, and body — used for convenience method signatures.
  */
 export type RequestOptions = Omit<NLcURLRequest, "url" | "method" | "body">;
+
+/** Split a Cookie header into its "name=value" pairs. */
+function cookiePairs(header: string | undefined): string[] {
+  return (header ?? "")
+    .split(";")
+    .map((pair) => pair.trim())
+    .filter((pair) => pair !== "");
+}
+
+/** Return the name of a "name=value" pair. */
+function cookieName(pair: string): string {
+  return pair.split("=", 1)[0]!.trim();
+}
+
+/**
+ * Combine the cookies of the caller with the cookies of the jar. A cookie of the caller replaces the jar cookies with the same name.
+ *
+ * @param {string | undefined} explicit - Cookie header of the caller.
+ * @param {string | undefined} fromJar - Cookie header of the jar.
+ * @returns {{ header: string; jarPairs: string[] }} The combined header, or an empty string without cookies, and the pairs in it that come from the jar.
+ */
+function combineCookies(explicit: string | undefined, fromJar: string | undefined): { header: string; jarPairs: string[] } {
+  const names = new Set(cookiePairs(explicit).map(cookieName));
+  const jarPairs = cookiePairs(fromJar).filter((pair) => !names.has(cookieName(pair)));
+  return { header: (explicit ? [explicit, ...jarPairs] : jarPairs).join("; "), jarPairs };
+}
+
+/** Where parts of the first request come from. A redirect needs this to choose them again. */
+interface RequestSources {
+  /** Whether each redirect target gets its proxy from the environment variables. */
+  proxyFromEnv: boolean;
+  /** Cookies that do not come from the jar. They are sent again until a redirect leaves the origin. */
+  explicitCookies: string | undefined;
+  /** Whether the session chooses the XSRF header. It stops after the first redirect to another origin. */
+  automaticXsrf: boolean;
+  /** Headers that the cache added for the first URL. */
+  cacheValidators?: Record<string, string>;
+}
+
+/** The last request that was sent, and its response. */
+interface Exchange {
+  request: NLcURLRequest;
+  response: NLcURLResponse;
+}
 
 /**
  * Manages a persistent HTTP session with connection pooling, cookie storage,
@@ -223,25 +269,36 @@ export class NLcURLSession {
 
     validateRequest(input as unknown as Record<string, unknown>);
 
-    const blockPrivateIPs = input.blockPrivateIPs ?? this.config.blockPrivateIPs;
-    const blockDangerousPorts = input.blockDangerousPorts ?? this.config.blockDangerousPorts;
-    if (blockPrivateIPs || blockDangerousPorts) {
-      validateUrlSafety(input.url, {
-        allowPrivateIPs: !blockPrivateIPs,
-        allowDangerousPorts: !blockDangerousPorts,
-      });
-    }
-
     if (this.rateLimiter) {
       await this.rateLimiter.acquire();
     }
 
-    let req = this.mergeDefaults(input);
-    const defaultProxy = req.proxy;
+    const merged = this.mergeDefaults(input);
+    const { blockPrivateIPs, blockDangerousPorts } = merged;
+    const callerOrigin = new URL(merged.url).origin;
 
-    req = await this.interceptors.processRequest(req);
+    const intercepted = await this.interceptors.processRequest(merged);
+    validateRequest(intercepted as unknown as Record<string, unknown>);
 
-    const proxyFromEnv = !(input.proxy ?? this.config.proxy) && req.proxy === defaultProxy;
+    let req: NLcURLRequest = {
+      ...intercepted,
+      ...snapshotOptions(intercepted),
+      url: this.absoluteURL(intercepted),
+      method: intercepted.method ?? "GET",
+      headers: normalizeHeaders(intercepted.headers),
+      blockPrivateIPs: intercepted.blockPrivateIPs ?? blockPrivateIPs,
+      blockDangerousPorts: intercepted.blockDangerousPorts ?? blockDangerousPorts,
+    };
+    validateUrl(req.url);
+    if (new URL(req.url).origin !== callerOrigin) {
+      this.removeCredentials(req.headers!);
+      req.auth = undefined;
+    }
+    req.url = this.hstsStore?.upgradeURL(req.url) ?? req.url;
+    this.checkUrlSafety(req.url, req);
+
+    const proxyFromEnv = !req.proxy;
+    if (proxyFromEnv) req.proxy = resolveEnvProxy(req.url);
 
     const compressionEncoding = req.compressBody ?? this.config.compressBody;
     const alreadyEncoded = Object.keys(req.headers ?? {}).some((name) => name.toLowerCase() === "content-encoding");
@@ -262,6 +319,20 @@ export class NLcURLSession {
       req = { ...req, method: "POST", headers };
     }
 
+    const headers = req.headers!;
+    if (req.auth && !headers["authorization"]) {
+      const authHeader = buildAuthHeader(req.auth, { method: req.method, url: req.url, headers });
+      if (authHeader) headers["authorization"] = authHeader;
+    }
+
+    const sources: RequestSources = {
+      proxyFromEnv,
+      explicitCookies: headers["cookie"],
+      automaticXsrf: Boolean(this.config.xsrfCookieName) && !Object.hasOwn(headers, this.xsrfHeader),
+    };
+    this.addCookies(headers, new URL(req.url), sources);
+    req.headers = normalizeHeaders(headers);
+
     const profile = this.resolveProfile(req);
 
     const negotiatorOptions: NegotiatorOptions = {
@@ -269,8 +340,8 @@ export class NLcURLSession {
       profile,
       insecure: req.insecure,
       tls: req.tls,
-      dns: req.dns ?? this.config.dns,
-      ech: req.ech ?? this.config.ech,
+      dns: req.dns,
+      ech: req.ech,
       altSvc: this.config.altSvc,
     };
 
@@ -278,7 +349,7 @@ export class NLcURLSession {
 
     this.logger.debug(`request ${req.method} ${req.url}`);
 
-    const cacheMode: CacheMode | undefined = req.cache;
+    const cacheMode: CacheMode | undefined = req.cache ?? this.config.cacheConfig?.mode;
     let cacheEval: ReturnType<CacheStore["evaluate"]> | undefined;
 
     if (this.cacheStore) {
@@ -309,10 +380,18 @@ export class NLcURLSession {
 
       if (cacheEval.conditionalHeaders) {
         req = { ...req, headers: { ...req.headers, ...cacheEval.conditionalHeaders } };
+        sources.cacheValidators = cacheEval.conditionalHeaders;
       }
     }
 
     req = await this.abortable(req.signal, () => drainRequestBody(req));
+
+    let sent = req;
+    const send = async (first: NLcURLRequest, redirectCount?: number): Promise<NLcURLResponse> => {
+      const exchange = await this.executeWithRedirects(first, negotiatorOptions, sources, redirectCount);
+      sent = exchange.request;
+      return exchange.response;
+    };
 
     let response: NLcURLResponse;
     if (this.config.retry && this.config.retry.count && this.config.retry.count > 0) {
@@ -324,24 +403,23 @@ export class NLcURLSession {
           jitter: this.config.retry.jitter ?? 200,
           retryOn: this.config.retry.retryOn,
         },
-        () => this.executeWithRedirects(req, negotiatorOptions, proxyFromEnv, cacheEval?.conditionalHeaders),
+        () => send(req),
         this.logger,
       );
     } else {
-      response = await this.executeWithRedirects(req, negotiatorOptions, proxyFromEnv, cacheEval?.conditionalHeaders);
+      response = await send(req);
     }
 
-    const authConfig = req.auth ?? this.config.auth;
-    if (response.status === 401 && authConfig?.type === "digest" && response.headers["www-authenticate"]) {
-      const authHeader = buildAuthHeader(authConfig, {
-        method: req.method ?? "GET",
-        url: req.url,
+    if (response.status === 401 && sent.auth?.type === "digest" && response.headers["www-authenticate"]) {
+      const authHeader = buildAuthHeader(sent.auth, {
+        method: sent.method,
+        url: sent.url,
         wwwAuthenticate: response.headers["www-authenticate"],
-        headers: req.headers as Record<string, string>,
+        headers: sent.headers,
       });
       if (authHeader) {
-        const retryReq = { ...req, headers: { ...req.headers, authorization: authHeader } };
-        response = await this.executeWithRedirects(retryReq, negotiatorOptions, proxyFromEnv, cacheEval?.conditionalHeaders);
+        response.body?.destroy();
+        response = await send({ ...sent, headers: normalizeHeaders(sent.headers, { authorization: authHeader }) }, response.redirectCount);
       }
     }
 
@@ -349,19 +427,11 @@ export class NLcURLSession {
       response.timings.total = Date.now() - totalStart;
     }
 
-    if (this.hstsStore) {
-      const stsHeader = response.headers["strict-transport-security"];
-      if (stsHeader) {
-        const responseUrl = new URL(response.url);
-        this.hstsStore.parseHeader(responseUrl.hostname, stsHeader, responseUrl.protocol === "https:");
-      }
-    }
-
     if (this.cacheStore && response.status === 304 && response.redirectCount === 0 && cacheEval?.matchedEntry) {
       this.logger.debug(`cache revalidation 304 ${req.method} ${req.url}`);
       response = this.cacheStore.mergeNotModified(cacheEval.matchedEntry, response);
     } else if (this.cacheStore && cacheEval?.shouldStore && cacheMode !== "no-store" && !response.body) {
-      this.cacheStore.store(response.request, response);
+      this.cacheStore.store(sent, response);
     }
 
     if (this.cookieJar) {
@@ -438,79 +508,29 @@ export class NLcURLSession {
   private throwIfNotOk(req: NLcURLRequest, response: NLcURLResponse): void {
     const shouldThrow = req.throwOnError ?? this.config.throwOnError;
     if (shouldThrow && !response.ok) {
+      response.body?.destroy();
       throw new HTTPError(`Request failed with status ${response.status}`, response.status);
     }
   }
 
+  /** Fill in the session defaults that do not depend on the final URL. The interceptors see the result. */
   private mergeDefaults(input: NLcURLRequest): NLcURLRequest {
     const cfg = this.config;
 
-    let url = input.url;
-    if (!url.startsWith("http://") && !url.startsWith("https://")) {
-      url = resolveURL(input.baseURL || cfg.baseURL, url);
-    }
-
+    let url = this.absoluteURL(input);
+    validateUrl(url);
     if (input.params) {
       url = appendParams(url, input.params);
     }
 
-    if (this.hstsStore) {
-      url = this.hstsStore.upgradeURL(url);
-    }
-
-    const headers: Record<string, string> = {};
-    if (cfg.headers) {
-      for (const [k, v] of Object.entries(cfg.headers)) {
-        validateHeaderName(k);
-        validateHeaderValue(k, v);
-        headers[k.toLowerCase()] = v;
-      }
-    }
-    if (input.headers) {
-      for (const [k, v] of Object.entries(input.headers)) {
-        validateHeaderName(k);
-        validateHeaderValue(k, v);
-        headers[k.toLowerCase()] = v;
-      }
-    }
+    const headers = normalizeHeaders(cfg.headers, input.headers);
 
     if (input.range && !headers["range"]) {
       headers["range"] = input.range;
     }
 
-    const authConfig = input.auth ?? cfg.auth;
-    if (authConfig && !headers["authorization"]) {
-      const authHeader = buildAuthHeader(authConfig, {
-        method: input.method ?? "GET",
-        url,
-        headers,
-      });
-      if (authHeader) {
-        headers["authorization"] = authHeader;
-      }
-    }
-
     if (input.expect100Continue && input.body && !headers["expect"]) {
       headers["expect"] = "100-continue";
-    }
-
-    if (this.cookieJar) {
-      const parsedUrl = new URL(url);
-      const cookieHeader = this.cookieJar.getCookieHeader(parsedUrl);
-      if (cookieHeader) {
-        const existing = headers["cookie"];
-        headers["cookie"] = existing ? `${existing}; ${cookieHeader}` : cookieHeader;
-      }
-
-      const xsrfCookieName = cfg.xsrfCookieName;
-      const xsrfHeaderName = cfg.xsrfHeaderName ?? "X-XSRF-TOKEN";
-      if (xsrfCookieName && !headers[xsrfHeaderName.toLowerCase()] && parsedUrl.protocol === "https:") {
-        const allCookies = this.cookieJar.all({ includeHttpOnly: true });
-        const xsrfCookie = allCookies.find((c) => c.name === xsrfCookieName);
-        if (xsrfCookie) {
-          headers[xsrfHeaderName.toLowerCase()] = xsrfCookie.value;
-        }
-      }
     }
 
     return {
@@ -522,7 +542,7 @@ export class NLcURLSession {
       ja3: input.ja3 ?? cfg.ja3,
       akamai: input.akamai ?? cfg.akamai,
       stealth: input.stealth ?? cfg.stealth,
-      proxy: input.proxy ?? cfg.proxy ?? resolveEnvProxy(url),
+      proxy: input.proxy ?? cfg.proxy,
       proxyAuth: input.proxyAuth ?? cfg.proxyAuth,
       followRedirects: input.followRedirects ?? cfg.followRedirects ?? true,
       maxRedirects: input.maxRedirects ?? cfg.maxRedirects ?? MAX_REDIRECTS,
@@ -532,12 +552,52 @@ export class NLcURLSession {
       acceptEncoding: input.acceptEncoding ?? cfg.acceptEncoding,
       dnsFamily: input.dnsFamily ?? cfg.dnsFamily,
       tls: input.tls ?? cfg.tls,
+      dns: input.dns ?? cfg.dns,
+      ech: input.ech ?? cfg.ech,
+      auth: input.auth ?? cfg.auth,
       throwOnError: input.throwOnError ?? cfg.throwOnError,
       onUploadProgress: input.onUploadProgress,
       onDownloadProgress: input.onDownloadProgress,
       blockPrivateIPs: input.blockPrivateIPs ?? cfg.blockPrivateIPs,
       blockDangerousPorts: input.blockDangerousPorts ?? cfg.blockDangerousPorts,
     };
+  }
+
+  /** Resolve the URL of a request against its base URL or that of the session. */
+  private absoluteURL({ url, baseURL }: NLcURLRequest): string {
+    if (typeof url !== "string") validateUrl(url);
+    return url.startsWith("http://") || url.startsWith("https://") ? url : resolveURL(baseURL || this.config.baseURL, url);
+  }
+
+  /** Refuse a URL that the safety options of the request do not allow. */
+  private checkUrlSafety(url: string, { blockPrivateIPs, blockDangerousPorts }: NLcURLRequest): void {
+    if (blockPrivateIPs || blockDangerousPorts) {
+      validateUrlSafety(url, { allowPrivateIPs: !blockPrivateIPs, allowDangerousPorts: !blockDangerousPorts });
+    }
+  }
+
+  /** Name of the XSRF header in lower case. */
+  private get xsrfHeader(): string {
+    return (this.config.xsrfHeaderName ?? DEFAULT_XSRF_HEADER).toLowerCase();
+  }
+
+  /** Remove the headers that are only for the origin they were set for. */
+  private removeCredentials(headers: Record<string, string>): void {
+    for (const name of ["cookie", "authorization", "proxy-authorization", DEFAULT_XSRF_HEADER.toLowerCase(), this.xsrfHeader]) {
+      delete headers[name];
+    }
+  }
+
+  /** Set the Cookie header for a URL, and the XSRF header from a jar cookie in it. */
+  private addCookies(headers: Record<string, string>, url: URL, { explicitCookies, automaticXsrf }: Pick<RequestSources, "explicitCookies" | "automaticXsrf">): void {
+    const { header, jarPairs } = combineCookies(explicitCookies, this.cookieJar?.getCookieHeader(url));
+    if (header) headers["cookie"] = header;
+    else delete headers["cookie"];
+
+    if (!automaticXsrf) return;
+    const token = url.protocol === "https:" ? jarPairs.find((pair) => cookieName(pair) === this.config.xsrfCookieName) : undefined;
+    if (token) headers[this.xsrfHeader] = token.slice(token.indexOf("=") + 1);
+    else delete headers[this.xsrfHeader];
   }
 
   private resolveProfile(req: NLcURLRequest): BrowserProfile | undefined {
@@ -577,13 +637,14 @@ export class NLcURLSession {
    *
    * @param {NLcURLRequest} req - The request.
    * @param {NegotiatorOptions} options - Connection options.
-   * @param {boolean} proxyFromEnv - Whether each redirect target gets its proxy from the environment variables.
-   * @param {Record<string, string>} [cacheValidators] - Headers that the cache added for the first URL.
-   * @returns {Promise<NLcURLResponse>} The final response.
+   * @param {RequestSources} sources - Where parts of the request come from.
+   * @param {number} [redirectCount] - Redirects that already led to this request.
+   * @returns {Promise<Exchange>} The final request with its response.
    */
-  private async executeWithRedirects(req: NLcURLRequest, options: NegotiatorOptions, proxyFromEnv: boolean, cacheValidators: Record<string, string> = {}): Promise<NLcURLResponse> {
+  private async executeWithRedirects(req: NLcURLRequest, options: NegotiatorOptions, sources: RequestSources, redirectCount = 0): Promise<Exchange> {
+    const { proxyFromEnv, cacheValidators = {} } = sources;
+    let { explicitCookies, automaticXsrf } = sources;
     let currentReq = req;
-    let redirectCount = 0;
     const maxRedirects = req.maxRedirects ?? MAX_REDIRECTS;
     const shouldFollow = req.followRedirects ?? true;
 
@@ -592,10 +653,16 @@ export class NLcURLSession {
 
       this.cacheStore?.invalidateIfUnsafe(currentReq.method ?? "GET", currentReq.url, response.status);
 
+      const stsHeader = response.headers["strict-transport-security"];
+      if (stsHeader) {
+        const { hostname, protocol } = new URL(currentReq.url);
+        this.hstsStore?.parseHeader(hostname, stsHeader, protocol === "https:");
+      }
+
       const isRedirect = REDIRECT_STATUSES.has(response.status);
       if (!isRedirect || !shouldFollow) {
         if (redirectCount > 0) {
-          return new NLcURLResponse({
+          const redirected = new NLcURLResponse({
             status: response.status,
             statusText: response.statusText,
             headers: response.headers,
@@ -608,19 +675,22 @@ export class NLcURLSession {
             timings: response.timings,
             request: response.request,
           });
+          return { request: currentReq, response: redirected };
         }
-        return response;
+        return { request: currentReq, response };
       }
 
       redirectCount++;
       if (redirectCount > maxRedirects) {
+        response.body?.destroy();
         throw new NLcURLError(`Maximum redirect limit (${maxRedirects}) exceeded`, "ERR_MAX_REDIRECTS");
       }
 
       const location = response.headers["location"];
       if (!location) {
-        return response;
+        return { request: currentReq, response };
       }
+      response.body?.destroy();
 
       if (response.rawHeaders) {
         const locationValues = response.rawHeaders.filter(([k]) => k.toLowerCase() === "location").map(([, v]) => v);
@@ -641,19 +711,16 @@ export class NLcURLSession {
         if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
           throw new NLcURLError(`Redirect to unsupported protocol: ${parsed.protocol}`, "ERR_INVALID_REDIRECT");
         }
+        parsed.username = "";
+        parsed.password = "";
+        redirectUrl = parsed.toString();
       } catch (err) {
         if (err instanceof NLcURLError) throw err;
         throw new NLcURLError(`Invalid redirect URL: ${location}`, "ERR_INVALID_REDIRECT");
       }
 
-      const blockPrivateIPs = currentReq.blockPrivateIPs ?? this.config.blockPrivateIPs;
-      const blockDangerousPorts = currentReq.blockDangerousPorts ?? this.config.blockDangerousPorts;
-      if (blockPrivateIPs || blockDangerousPorts) {
-        validateUrlSafety(redirectUrl, {
-          allowPrivateIPs: !blockPrivateIPs,
-          allowDangerousPorts: !blockDangerousPorts,
-        });
-      }
+      redirectUrl = this.hstsStore?.upgradeURL(redirectUrl) ?? redirectUrl;
+      this.checkUrlSafety(redirectUrl, currentReq);
 
       if (this.cookieJar) {
         const url = new URL(response.url);
@@ -680,31 +747,21 @@ export class NLcURLSession {
         delete headers[name];
       }
 
-      if (this.cookieJar) {
-        const parsedUrl = new URL(redirectUrl);
-        const cookieHeader = this.cookieJar.getCookieHeader(parsedUrl);
-        if (cookieHeader) {
-          headers["cookie"] = cookieHeader;
-        } else {
-          delete headers["cookie"];
-        }
-      }
-
       const originalParsed = new URL(currentReq.url);
       const redirectParsed = new URL(redirectUrl);
 
-      if (originalParsed.protocol === "https:" && redirectParsed.protocol === "http:") {
-        delete headers["authorization"];
-        delete headers["proxy-authorization"];
-        delete headers["cookie"];
-        this.logger.warn(`Stripping sensitive headers on HTTPS→HTTP downgrade redirect to ${redirectUrl}`);
+      let { auth } = currentReq;
+      if (originalParsed.origin !== redirectParsed.origin) {
+        this.removeCredentials(headers);
+        explicitCookies = undefined;
+        automaticXsrf = false;
+        auth = undefined;
       }
 
-      const originalOrigin = originalParsed.origin;
-      const redirectOrigin = redirectParsed.origin;
-      if (originalOrigin !== redirectOrigin) {
-        delete headers["authorization"];
-        delete headers["proxy-authorization"];
+      if (originalParsed.protocol === "https:" && redirectParsed.protocol === "http:") {
+        this.logger.warn(`Stripping sensitive headers on HTTPS→HTTP downgrade redirect to ${redirectUrl}`);
+      } else {
+        this.addCookies(headers, redirectParsed, { explicitCookies, automaticXsrf });
       }
 
       const refPolicy: ReferrerPolicy = (currentReq.referrerPolicy ?? this.config.referrerPolicy ?? "strict-origin-when-cross-origin") as ReferrerPolicy;
@@ -723,6 +780,7 @@ export class NLcURLSession {
         method,
         body,
         headers,
+        auth,
         proxy: proxyFromEnv ? resolveEnvProxy(redirectUrl) : currentReq.proxy,
       };
     }

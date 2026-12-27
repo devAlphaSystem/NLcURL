@@ -7,7 +7,7 @@
 import { describe, it } from "node:test";
 import { strict as assert } from "node:assert";
 import { NLcURLError } from "../../src/core/errors.js";
-import { validateUrlSafety, validateHeaderName, validateHeaderValue, assertNonEmptyString, assertPositiveNumber, assertNonNegativeInt, assertEnum, assertPlainObject, validateUrl, validateTimeout, validateRequest, validateRetryConfig, validateRateLimitConfig } from "../../src/core/validation.js";
+import { isPrivateIP, validateUrlSafety, validateHeaderName, validateHeaderValue, assertNonEmptyString, assertPositiveNumber, assertNonNegativeInt, assertEnum, assertPlainObject, validateUrl, validateTimeout, validateRequest, validateRetryConfig, validateRateLimitConfig } from "../../src/core/validation.js";
 
 describe("validateUrlSafety", () => {
   it("allows standard HTTPS URLs", () => {
@@ -99,6 +99,33 @@ describe("validateUrlSafety", () => {
     assert.doesNotThrow(() => validateUrlSafety("http://8.8.8.8/"));
     assert.doesNotThrow(() => validateUrlSafety("http://1.1.1.1/"));
   });
+
+  for (const host of ["::ffff:127.0.0.1", "::ffff:7f00:1", "::ffff:169.254.169.254", "::ffff:a9fe:a9fe", "::ffff:192.168.1.1", "::127.0.0.1", "::7f00:1", "::10.0.0.1", "::a00:1"]) {
+    it(`blocks a private IPv4 address written as ${host} (RFC 4291 §2.5.5)`, () => {
+      assert.throws(() => validateUrlSafety(`http://[${host}]/`), { code: "ERR_VALIDATION", message: /private\/reserved IP address/ });
+    });
+  }
+
+  for (const host of ["::ffff:8.8.8.8", "::ffff:808:808", "::8.8.8.8", "2606:4700::7f00:1", "2606:4700::ffff:a00:1"]) {
+    it(`allows the public address ${host}`, () => {
+      assert.doesNotThrow(() => validateUrlSafety(`http://[${host}]/`));
+    });
+  }
+});
+
+describe("isPrivateIP with addresses that are not compressed, as from an AAAA record", () => {
+  for (const [ip, expected] of [
+    ["0:0:0:0:0:0:0:1", true],
+    ["0:0:0:0:0:0:0:0", true],
+    ["0:0:0:0:0:ffff:7f00:1", true],
+    ["0:0:0:0:0:0:a00:1", true],
+    ["0:0:0:0:0:ffff:808:808", false],
+    ["2606:4700:0:0:0:0:7f00:1", false],
+  ] as const) {
+    it(`${expected ? "blocks" : "allows"} ${ip}`, () => {
+      assert.equal(isPrivateIP(ip), expected);
+    });
+  }
 });
 
 describe("validateHeaderName", () => {
@@ -142,6 +169,20 @@ describe("validateHeaderValue", () => {
   it("rejects values with carriage return", () => {
     assert.throws(() => validateHeaderValue("X-Test", "value\revil"), NLcURLError);
   });
+
+  it("accepts U+0080 to U+00FF and a tab inside the value", () => {
+    assert.doesNotThrow(() => validateHeaderValue("X-Test", "a\tb\u0080\u00FF"));
+  });
+
+  for (const [name, value] of [
+    ["U+0100, whose low byte is NUL", "a\u0100"],
+    ["U+0141, whose low byte is a printable letter", "a\u0141"],
+    ["a surrogate pair", "a\u{1F600}"],
+  ] as const) {
+    it(`rejects ${name}, which Latin-1 cannot hold`, () => {
+      assert.throws(() => validateHeaderValue("X-Test", value), { code: "ERR_VALIDATION", message: 'HTTP header "X-Test" contains characters outside Latin-1' });
+    });
+  }
 });
 
 describe("assertNonEmptyString", () => {
