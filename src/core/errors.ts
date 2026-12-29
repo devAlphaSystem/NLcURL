@@ -1,3 +1,10 @@
+import { types } from "node:util";
+
+/** Return a thrown value as it is when it is an Error, also one of another realm. Any other value becomes the message of an Error. */
+export function toError(value: unknown): Error {
+  return value instanceof Error || types.isNativeError(value) ? (value as Error) : new Error(String(value));
+}
+
 /**
  * Base error class for all NLcURL errors, providing a machine-readable error code
  * and structured JSON serialization.

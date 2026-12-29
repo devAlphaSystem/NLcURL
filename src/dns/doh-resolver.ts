@@ -5,6 +5,7 @@ import { buildDNSQuery, parseDNSResponse } from "./codec.js";
 import type { DoHConfig, DNSRecord } from "./types.js";
 import { RTYPE } from "./types.js";
 import { DNSCache } from "./cache.js";
+import { assertTimerDelay } from "../core/validation.js";
 import { sniName } from "../utils/url.js";
 
 const DOH_CONTENT_TYPE = "application/dns-message";
@@ -29,6 +30,7 @@ export class DoHResolver {
    * @param {DoHConfig} config - DoH connection and cache configuration.
    */
   constructor(config: DoHConfig) {
+    assertTimerDelay(config.timeout, "dns.doh.timeout");
     this.serverUrl = new URL(config.server);
     this.method = config.method ?? "POST";
     this.timeout = config.timeout ?? DEFAULT_TIMEOUT;

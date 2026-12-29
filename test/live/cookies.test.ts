@@ -23,8 +23,8 @@ describe("Cookie persistence across requests", { timeout: LIVE_TIMEOUT }, () => 
       const cookieResp = await session.get(`${HTTPBIN}/cookies`);
       assertOk(cookieResp, "Cookie read");
       const json = cookieResp.json<{ cookies: Record<string, string> }>();
-      assert.equal(json.cookies.session_token, "abc123");
-      assert.equal(json.cookies.user, "testuser");
+      assert.equal(json.cookies["session_token"], "abc123");
+      assert.equal(json.cookies["user"], "testuser");
     } finally {
       session.close();
     }
@@ -40,8 +40,8 @@ describe("Cookie persistence across requests", { timeout: LIVE_TIMEOUT }, () => 
       const resp = await session.get(`${HTTPBIN}/cookies`);
       assertOk(resp);
       const json = resp.json<{ cookies: Record<string, string> }>();
-      assert.equal(json.cookies.first, "aaa");
-      assert.equal(json.cookies.second, "bbb");
+      assert.equal(json.cookies["first"], "aaa");
+      assert.equal(json.cookies["second"], "bbb");
     } finally {
       session.close();
     }
@@ -100,7 +100,7 @@ describe("Cookie with custom CookieJar", { timeout: LIVE_TIMEOUT }, () => {
       const resp = await session.get(`${HTTPBIN}/cookies`);
       assertOk(resp);
       const json = resp.json<{ cookies: Record<string, string> }>();
-      assert.equal(json.cookies.preloaded, "yes");
+      assert.equal(json.cookies["preloaded"], "yes");
     } finally {
       session.close();
     }

@@ -16,6 +16,9 @@ const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS", "QUERY"]);
 
 const CACHEABLE_STATUS = new Set([200, 203, 204, 206, 300, 301, 308, 404, 405, 410, 414, 501]);
 
+/** Fields that describe the stored body. A 304 response brings no new body, so it does not update them. */
+const BODY_FIELDS = new Set(["content-length", "content-encoding", "transfer-encoding"]);
+
 /** An entry with the key of the security, route and identity options that its response came with. */
 type StoredEntry = CacheEntry & { identity: string };
 
@@ -247,20 +250,21 @@ export class CacheStore {
 
     const bodySize = response.rawBody.length;
 
+    const stored = this.variants.get(key) ?? [];
+    const existingIdx = stored.findIndex((e) => e.identity === identity && this.varyMatchesEntry(e, varyFields, varyHeaders));
+    if (existingIdx !== -1) {
+      const existing = stored[existingIdx]!;
+      this.currentSize -= existing.bodySize;
+      this.entryCount--;
+      stored.splice(existingIdx, 1);
+    }
+
     this.evictIfNeeded(bodySize);
 
     let entries = this.variants.get(key);
     if (!entries) {
       entries = [];
       this.variants.set(key, entries);
-    }
-
-    const existingIdx = entries.findIndex((e) => e.identity === identity && this.varyMatchesEntry(e, varyFields, varyHeaders));
-    if (existingIdx !== -1) {
-      const existing = entries[existingIdx]!;
-      this.currentSize -= existing.bodySize;
-      this.entryCount--;
-      entries.splice(existingIdx, 1);
     }
 
     const now = Date.now();
@@ -278,6 +282,7 @@ export class CacheStore {
       status: response.status,
       statusText: response.statusText,
       headers: { ...response.headers },
+      rawHeaders: copyFields(response.rawHeaders),
       body: Buffer.from(response.rawBody),
       httpVersion: response.httpVersion,
       url: response.url,
@@ -325,7 +330,8 @@ export class CacheStore {
 
   /**
    * Merges a 304 Not Modified response with a stale cache entry, producing
-   * a fresh response with updated headers. The body is a stream when the 304 response was streamed.
+   * a fresh response with updated headers. A field of the 304 response replaces all stored fields
+   * with the same name (RFC 9111 §3.2). The body is a stream when the 304 response was streamed.
    *
    * @param {CacheEntry} entry - The stale cache entry.
    * @param {NLcURLResponse} response304 - The 304 response.
@@ -334,11 +340,14 @@ export class CacheStore {
   mergeNotModified(entry: CacheEntry, response304: NLcURLResponse): NLcURLResponse {
     const mergedHeaders = { ...entry.headers };
     for (const [k, v] of Object.entries(response304.headers)) {
-      if (k === "content-length" || k === "content-encoding" || k === "transfer-encoding") continue;
+      if (BODY_FIELDS.has(k)) continue;
       mergedHeaders[k] = v;
     }
+    const updates = response304.rawHeaders.filter(([name]) => !BODY_FIELDS.has(name.toLowerCase()));
+    const mergedRawHeaders = replaceFields(entry, updates);
 
     entry.headers = mergedHeaders;
+    entry.rawHeaders = mergedRawHeaders;
     entry.storedAt = Date.now();
     if (response304.headers["etag"]) entry.etag = response304.headers["etag"];
     if (response304.headers["last-modified"]) entry.lastModified = response304.headers["last-modified"];
@@ -350,7 +359,8 @@ export class CacheStore {
     return new NLcURLResponse({
       status: entry.status,
       statusText: entry.statusText,
-      headers: mergedHeaders,
+      headers: { ...mergedHeaders },
+      rawHeaders: copyFields(mergedRawHeaders),
       ...cachedBody(entry, streamed),
       httpVersion: entry.httpVersion,
       url: entry.url,
@@ -369,12 +379,12 @@ export class CacheStore {
    * @returns {NLcURLResponse} The reconstituted response with Age header.
    */
   responseFromEntry(entry: CacheEntry, req: NLcURLRequest): NLcURLResponse {
-    const headers = { ...entry.headers };
-    headers["age"] = String(Math.floor(this.computeCurrentAge(entry)));
+    const age = String(Math.floor(this.computeCurrentAge(entry)));
     return new NLcURLResponse({
       status: entry.status,
       statusText: entry.statusText,
-      headers,
+      headers: { ...entry.headers, age },
+      rawHeaders: replaceFields(entry, [["age", age]]),
       ...cachedBody(entry, req.stream ?? false),
       httpVersion: entry.httpVersion,
       url: entry.url,
@@ -482,6 +492,18 @@ export class CacheStore {
       if (!this.evictOne()) break;
     }
   }
+}
+
+/** Copy header pairs, so that a change to one list does not reach the other. */
+function copyFields(fields: Array<[string, string]>): Array<[string, string]> {
+  return fields.map(([name, value]) => [name, value]);
+}
+
+/** Return the header pairs of an entry, with the given pairs in place of all pairs that have the same names. */
+function replaceFields(entry: CacheEntry, updates: Array<[string, string]>): Array<[string, string]> {
+  const replaced = new Set(updates.map(([name]) => name.toLowerCase()));
+  const stored = entry.rawHeaders ?? Object.entries(entry.headers);
+  return copyFields([...stored.filter(([name]) => !replaced.has(name.toLowerCase())), ...updates]);
 }
 
 /** Return the body of an entry in the form that a buffered or a streamed response has. */

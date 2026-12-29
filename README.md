@@ -8,35 +8,44 @@ NLcURL (Next-Level cURL) provides HTTP/1.1 and HTTP/2 request capabilities with 
 
 ## Documentation
 
-For full API reference, configuration options, and advanced usage examples, please visit the official documentation: [https://docs.alphasystem.dev/docs/nlcurl](https://docs.alphasystem.dev/docs/nlcurl).
+The documentation is in the [`docs/`](docs/) folder of this repository:
+
+| Document | Contents |
+|----------|----------|
+| [Onboarding Guide](docs/onboarding.md) | From the first request to production integration |
+| [API Reference](docs/api.md) | All exports of the `nlcurl` package |
+| [Configuration Reference](docs/configuration.md) | Configuration options, defaults, and valid values |
+| [Examples](docs/examples.md) | Usage patterns |
+| [Module Reference](docs/modules.md) | Architecture and internal modules |
+| [Setup Guide](docs/setup.md) | Build, test, and development environment |
 
 ## Features
 
-- **TLS Fingerprint Impersonation** — Reproduce the exact TLS ClientHello of Chrome, Firefox, Safari, Edge, and Tor across 49 resolvable browser profiles, covering JA3, JA4, and Akamai HTTP/2 fingerprints.
-- **Custom Stealth TLS Engine** — A from-scratch TLS 1.2/1.3 implementation with GREASE injection (RFC 8701), configurable cipher suites, extension ordering, Encrypted Client Hello (ECH) support, HelloRetryRequest handling, KeyUpdate post-handshake rekeying, Extended Master Secret (RFC 7627), and seamless TLS version fallback.
-- **HTTP/1.1 & HTTP/2** — Full HTTP/1.1 with chunked transfer encoding, obs-fold header handling, and TE/CL conflict detection. HTTP/2 with HPACK compression, stream multiplexing, configurable flow control, MAX_CONCURRENT_STREAMS enforcement, PUSH_PROMISE rejection, and CONTINUATION size limits.
-- **Connection Pooling** — Per-origin connection reuse with idle eviction, limits per origin and in total, and automatic HTTP/2 multiplexing. A request reuses only connections that were opened with the same security and identity options.
-- **RFC 6265 Cookie Jar** — Persistent cookie storage with Public Suffix List validation, `__Host-`/`__Secure-` prefix enforcement, `SameSite` enforcement (Strict/Lax/None with Secure requirement per RFC 6265bis), CHIPS partitioned cookies, and Netscape file format import/export.
-- **HTTP Caching (RFC 9111)** — In-memory cache with multi-variant `Vary` support, `s-maxage`/`max-age` freshness, `ETag`/`Last-Modified` conditional revalidation, `Age` header, request-side `Cache-Control`, unsafe method invalidation, `stale-while-revalidate`, heuristic freshness, and five cache modes.
+- **TLS Fingerprint Impersonation** — 39 browser profiles of Chrome, Firefox, Safari, Edge, and Tor for the TLS ClientHello (with the stealth engine), HTTP/2 settings, and headers, covering JA3, JA4, and Akamai HTTP/2 fingerprints.
+- **Custom Stealth TLS Engine** — A from-scratch TLS 1.2/1.3 implementation with GREASE injection (RFC 8701), cipher suites and extension order from the browser profile, Encrypted Client Hello (ECH) support, HelloRetryRequest handling, KeyUpdate post-handshake rekeying, Extended Master Secret (RFC 7627), and seamless TLS version fallback.
+- **HTTP/1.1 & HTTP/2** — HTTP/1.1 with chunked responses, obs-fold header handling, and TE/CL conflict handling. HTTP/2 with HPACK compression, stream multiplexing, flow control, MAX_CONCURRENT_STREAMS enforcement, PUSH_PROMISE rejection, and CONTINUATION size limits.
+- **Connection Pooling** — Per-origin connection reuse with idle eviction, limits per origin and in total, and automatic HTTP/2 multiplexing. A request reuses only connections that were opened with the same TLS, proxy, DNS, and profile options.
+- **RFC 6265 Cookie Jar** — Persistent cookie storage with Public Suffix List validation, `__Host-`/`__Secure-` prefix enforcement, `SameSite` filtering for a cross-site context that the caller gives (Strict/Lax/None with Secure requirement per RFC 6265bis), `Partitioned` attribute parsing, and Netscape file format import/export.
+- **HTTP Caching (RFC 9111)** — In-memory cache with multi-variant `Vary` support, `s-maxage`/`max-age` freshness, `ETag`/`Last-Modified` conditional revalidation, `Age` header, request-side `Cache-Control`, unsafe method invalidation, heuristic freshness, and five cache modes.
 - **HSTS (RFC 6797)** — Automatic `http://` to `https://` upgrading with `includeSubDomains` support and configurable preload lists.
-- **DNS-over-HTTPS (RFC 8484)** — Wire-format DoH with GET/POST methods, EDNS(0) with padding (RFC 6891/7830), bootstrap resolution, and integrated DNS caching.
+- **DNS-over-HTTPS (RFC 8484)** — Wire-format DoH with GET/POST methods, EDNS(0) with padding (RFC 6891/7830), bootstrap resolution, and integrated DNS caching. Sessions use it only for ECH lookups, not for host addresses.
 - **HTTPS Resource Records (RFC 9460)** — SVCB/HTTPS DNS record resolution for ALPN hints, ECH config delivery, and address hints. Needs a DNS-over-HTTPS server (`dns.doh`).
-- **SSRF Protection** — Optional private/reserved IP and dangerous-port blocking, including redirect validation and DNS-resolved address filtering.
-- **Proxy Support** — HTTP CONNECT tunneling, HTTPS proxies, SOCKS4/4a, and SOCKS5 with optional username/password authentication. Environment variable resolution (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`), applied again to each redirect target.
-- **WebSocket (RFC 6455)** — Full WebSocket client with TLS fingerprinting, per-message deflate compression (RFC 7692), control frame validation (≤125 bytes), ping/pong, and binary/text framing. Invalid data from the server closes the connection with the matching close code.
-- **Server-Sent Events** — W3C EventSource-compliant SSE parser with streaming async generator interface, UTF-8 BOM stripping, and cross-chunk CRLF handling, plus a client that reconnects by itself.
+- **SSRF Protection** — Optional private/reserved IP and dangerous-port blocking, including redirect validation and DNS-resolved address filtering for connections without a proxy.
+- **Proxy Support** — HTTP CONNECT tunneling, HTTPS proxies, SOCKS4a, and SOCKS5 with optional username/password authentication. Environment variable resolution (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`), applied again to each redirect target.
+- **WebSocket (RFC 6455)** — WebSocket client with TLS fingerprinting, per-message deflate compression (RFC 7692), control frame validation (≤125 bytes), ping/pong, and binary/text framing. Frame errors that the client detects, invalid UTF-8 text, and corrupt compressed data close the connection with the matching close code.
+- **Server-Sent Events** — SSE parser with streaming async generator interface, UTF-8 BOM stripping, and cross-chunk CRLF handling, plus a client that reconnects by itself.
 - **Request/Response Interceptors** — Middleware pipeline for modifying requests before send and responses after receipt.
 - **Retry with Backoff** — Configurable automatic retry with linear or exponential backoff, jitter, `Retry-After` header respect, and custom retry predicates.
 - **Rate Limiting** — Token-bucket rate limiter with configurable request quotas and automatic queuing.
 - **Request Body Compression** — Outgoing compression of string and binary bodies with gzip, deflate, and Brotli.
-- **Response Decompression** — Automatic decompression of gzip, deflate, Brotli, and zstd (Node.js 20.10+) with multi-layer encoding support, ratio checks, and buffered output limits.
+- **Response Decompression** — Automatic decompression of gzip, deflate, Brotli, and zstd (Node.js 22.15+) with multi-layer encoding support. Buffered responses also have ratio checks, and output limits for gzip, deflate, and Brotli.
 - **Happy Eyeballs v2 (RFC 8305)** — Dual-stack connection racing with 250ms stagger for optimal latency.
-- **Alt-Svc (RFC 7838)** — HTTP Alternative Services tracking with automatic protocol upgrade preference.
+- **Alt-Svc (RFC 7838)** — HTTP Alternative Services tracking. Requests do not use the stored alternatives.
 - **FormData (RFC 7578)** — Multipart form-data encoding with file upload support. Native `FormData`, `Blob`, and `File` bodies are also accepted.
-- **Authentication** — Built-in Basic, Bearer, Digest (RFC 7616), and AWS Signature V4 authentication, plus Digest proxy authentication.
-- **Progress Callbacks** — Upload and download progress events with byte counts and percentages.
+- **Authentication** — Built-in Basic, Bearer, and Digest (RFC 7616) authentication, plus helper functions for Digest proxy authentication.
+- **Progress Callbacks** — Byte counts at the start and end of an upload and at the end of a download, for HTTP/1.1 requests without `stream`.
 - **Structured Logging** — Console and JSON logger implementations with child logger support and configurable log levels.
-- **CLI Tool** — `nlcurl` command-line interface with curl-compatible flags, including joined short flags such as `-sSL`, for scripting and interactive use.
+- **CLI Tool** — `nlcurl` command-line interface with curl-like flags, including joined short flags such as `-sSL`, for scripting and interactive use.
 - **Zero Dependencies** — Pure TypeScript with no runtime dependencies. Requires only Node.js ≥ 18.17.0.
 
 ## Installation
@@ -115,7 +124,11 @@ const ws = new WebSocketClient("wss://echo.websocket.events", {
 });
 
 ws.on("open", () => ws.sendText("Hello"));
-ws.on("message", (data) => console.log(data));
+ws.on("message", (data) => {
+  console.log(data);
+  ws.close();
+});
+ws.on("error", (error) => console.error(error.message));
 ws.on("close", (code, reason) => console.log("Closed:", code));
 ```
 
@@ -150,9 +163,9 @@ nlcurl -sSL -o page.html https://example.com
 | Edge | `edge99` through `edge136`, `edge_latest`, `edge` |
 | Tor | `tor133` through `tor145`, `tor_latest`, `tor` |
 
-Names ignore letter case, dashes, underscores, and spaces, so `chromeLatest` and `chrome_latest` are the same profile.
+Names ignore letter case, dashes, underscores, and spaces, so `chromeLatest` and `chrome_latest` are the same profile. Not every version in a range has a profile. `nlcurl --list-profiles` prints the names, except the short forms such as `chrome`.
 
-Each profile includes a complete TLS fingerprint (cipher suites, extensions, supported groups, signature algorithms), HTTP/2 settings fingerprint (SETTINGS frame, WINDOW_UPDATE, pseudo-header order, priority frames), and default HTTP headers with an accurate User-Agent string.
+Each profile includes a complete TLS fingerprint (cipher suites, extensions, supported groups, signature algorithms), HTTP/2 settings fingerprint (SETTINGS frame, WINDOW_UPDATE, pseudo-header order), and default HTTP headers with an accurate User-Agent string.
 
 ## Standards Compliance
 
@@ -179,14 +192,14 @@ NLcURL implements or references the following RFCs and standards:
 | RFC 7692 | WebSocket Compression — permessage-deflate negotiation |
 | RFC 7838 | HTTP Alt-Svc — alternative service advertisement |
 | RFC 7578 | Multipart Form Data — multipart/form-data encoding |
-| RFC 7616 | HTTP Digest Authentication — MD5/SHA-256, qop=auth |
+| RFC 7616 | HTTP Digest Authentication — MD5, and SHA-256 if the server quotes the name, qop=auth |
 | RFC 1928 | SOCKS5 — proxy protocol with auth negotiation |
 | RFC 5869 | HKDF — key derivation for TLS key schedule |
 | RFC 9180 | HPKE — Hybrid Public Key Encryption for ECH |
 | RFC 8297 | 103 Early Hints — Link header parsing |
 | RFC 6891 | EDNS(0) — Extension Mechanisms for DNS OPT records |
 | RFC 7830 | DNS Padding — query size obfuscation for privacy |
-| RFC 6265bis | Cookie SameSite — Strict/Lax/None enforcement, Secure requirement |
+| RFC 6265bis | Cookie SameSite — Strict/Lax/None filtering with a cross-site context, Secure requirement |
 
 ## License
 

@@ -1,6 +1,7 @@
 import type { RetryConfig } from "../core/request.js";
 import { NLcURLResponse } from "../core/response.js";
-import { AbortError, NLcURLError, TLSError, TimeoutError, ConnectionError, ProtocolError } from "../core/errors.js";
+import { MAX_TIMER_DELAY } from "../core/validation.js";
+import { AbortError, NLcURLError, TLSError, TimeoutError, ConnectionError, ProtocolError, toError } from "../core/errors.js";
 import { type Logger, getDefaultLogger } from "../utils/logger.js";
 import { getRetryAfterMs } from "./retry-after.js";
 
@@ -70,7 +71,7 @@ export async function withRetry(config: RetryConfig | undefined, execute: (ctx: 
     } catch (err) {
       if (err instanceof AbortError || (err instanceof NLcURLError && err.code === "ERR_VALIDATION")) throw err;
 
-      const error = err instanceof Error ? err : new Error(String(err));
+      const error = toError(err);
       if (attempt < count && retryOn(error)) {
         lastError = error;
         continue;
@@ -85,5 +86,5 @@ export async function withRetry(config: RetryConfig | undefined, execute: (ctx: 
 }
 
 function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+  return new Promise((resolve) => setTimeout(resolve, Math.min(ms, MAX_TIMER_DELAY)));
 }

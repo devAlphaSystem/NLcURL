@@ -91,7 +91,7 @@ describe("Real-world compressed responses", { timeout: SLOW_TIMEOUT }, () => {
     assertOk(resp);
 
     const json = resp.json() as Record<string, string>;
-    assert.ok(json.current_user_url, "GitHub API should return index");
+    assert.ok(json["current_user_url"], "GitHub API should return index");
   });
 
   it("decompresses Cloudflare response", async () => {

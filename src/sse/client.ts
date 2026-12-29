@@ -7,6 +7,8 @@ import { EventEmitter } from "node:events";
 import type { Readable } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
 import type { ServerSentEvent } from "../core/request.js";
+import { toError } from "../core/errors.js";
+import { assertPlainObject, MAX_TIMER_DELAY } from "../core/validation.js";
 import { SSEParser } from "./parser.js";
 
 /** Configuration for the SSE client. */
@@ -59,6 +61,7 @@ export class SSEClient extends EventEmitter {
 
   constructor(url: string, options: SSEClientOptions) {
     super();
+    if (options.headers) assertPlainObject(options.headers, "headers");
     this.url = url;
     this.retryMs = options.retryMs ?? 3000;
     this.maxRetries = options.maxRetries ?? Infinity;
@@ -67,8 +70,9 @@ export class SSEClient extends EventEmitter {
     this.connect();
   }
 
-  /** Close the SSE connection and stop reconnecting. */
+  /** Close the SSE connection and stop reconnecting. No event follows the "close" event. */
   close(): void {
+    if (this.aborted) return;
     this.aborted = true;
     this.state = "closed";
     this.destroyBody();
@@ -77,6 +81,17 @@ export class SSEClient extends EventEmitter {
       this.reconnectTimer = null;
     }
     this.emit("close");
+  }
+
+  /** Close from inside connect(). An exception of a "close" listener is thrown outside its error handling, so that it is reported. */
+  private closeItself(): void {
+    try {
+      this.close();
+    } catch (err) {
+      setImmediate(() => {
+        throw err;
+      });
+    }
   }
 
   /** Close the connection of the current response, if its body is a stream. */
@@ -109,9 +124,8 @@ export class SSEClient extends EventEmitter {
         this.destroyBody();
         const err = new Error(`SSE connection failed with status ${result.status}`);
         this.emit("error", err);
-        if (result.status >= 400 && result.status < 500 && result.status !== 408 && result.status !== 429) {
-          this.state = "closed";
-          this.emit("close");
+        if (result.status === 204 || (result.status >= 400 && result.status < 500 && result.status !== 408 && result.status !== 429)) {
+          this.closeItself();
           return;
         }
         this.scheduleReconnect();
@@ -133,7 +147,7 @@ export class SSEClient extends EventEmitter {
         parser.feed(text);
 
         let event: ServerSentEvent | null;
-        while ((event = parser.pull()) !== null) {
+        while (!this.aborted && (event = parser.pull()) !== null) {
           if (event.id) this.lastEventId = event.id;
           if (event.retry !== undefined) this.retryMs = event.retry;
           this.emit("event", event);
@@ -145,7 +159,7 @@ export class SSEClient extends EventEmitter {
       parser.feed(decoder.end());
       parser.flush();
       let event: ServerSentEvent | null;
-      while ((event = parser.pull()) !== null) {
+      while (!this.aborted && (event = parser.pull()) !== null) {
         if (event.id) this.lastEventId = event.id;
         this.emit("event", event);
       }
@@ -156,7 +170,7 @@ export class SSEClient extends EventEmitter {
     } catch (err) {
       if (this.aborted) return;
       if (!waitingForData || this.listenerCount("error") > 0) {
-        this.emit("error", err instanceof Error ? err : new Error(String(err)));
+        this.emit("error", toError(err));
       }
       this.scheduleReconnect();
     }
@@ -166,14 +180,14 @@ export class SSEClient extends EventEmitter {
     if (this.aborted) return;
     this.retryCount++;
     if (this.retryCount > this.maxRetries) {
-      this.state = "closed";
-      this.emit("close");
+      this.closeItself();
       return;
     }
     this.state = "connecting";
+    const delay = Math.min(this.retryMs, MAX_TIMER_DELAY);
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       this.connect();
-    }, this.retryMs);
+    }, delay);
   }
 }

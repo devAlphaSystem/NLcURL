@@ -40,8 +40,8 @@ describe("HTTP GET requests", { timeout: LIVE_TIMEOUT }, () => {
     });
     assertOk(resp);
     const json = resp.json<{ args: Record<string, string> }>();
-    assert.equal(json.args.foo, "bar");
-    assert.equal(json.args.count, "42");
+    assert.equal(json.args["foo"], "bar");
+    assert.equal(json.args["count"], "42");
   });
 
   it("receives gzip-compressed response", async () => {
@@ -84,8 +84,8 @@ describe("HTTP POST requests", { timeout: LIVE_TIMEOUT }, () => {
     });
     assertOk(resp, "httpbin POST form");
     const json = resp.json<{ form: Record<string, string> }>();
-    assert.equal(json.form.username, "test");
-    assert.equal(json.form.password, "secret");
+    assert.equal(json.form["username"], "test");
+    assert.equal(json.form["password"], "secret");
   });
 
   it("POSTs string body", async () => {

@@ -1,4 +1,5 @@
-import type { DNSRecord } from "./types.js";
+import { parseAAAARecord, parseARecord } from "./codec.js";
+import { RTYPE, type DNSRecord } from "./types.js";
 
 /** Stored DNS cache entry with TTL and access tracking. */
 export interface DNSCacheEntry {
@@ -28,6 +29,12 @@ export interface DNSCacheConfig {
   maxTTL?: number;
   /** Enable DNS rebinding protection by pinning IPs on first resolution. */
   pinning?: boolean;
+}
+
+/** Return the IP addresses of the given type in an answer, which can also have other records, such as a CNAME. */
+function addressesOf(type: "A" | "AAAA", records: DNSRecord[]): Set<string> {
+  const [parse, length] = type === "A" ? [parseARecord, 4] : [parseAAAARecord, 16];
+  return new Set(records.filter((r) => r.type === RTYPE[type] && r.data.length === length).map((r) => parse(r.data)));
 }
 
 /** LRU cache for DNS records with configurable TTL bounds and optional rebinding protection. */
@@ -95,7 +102,7 @@ export class DNSCache {
     let pinnedAddresses: Set<string> | undefined;
 
     if (this.pinning && (type === "A" || type === "AAAA")) {
-      const newAddresses = new Set(records.map((r) => String(r.data)));
+      const newAddresses = addressesOf(type, records);
 
       if (existing?.pinnedAddresses) {
         for (const addr of newAddresses) {
@@ -104,7 +111,7 @@ export class DNSCache {
           }
         }
         pinnedAddresses = existing.pinnedAddresses;
-      } else {
+      } else if (newAddresses.size > 0) {
         pinnedAddresses = newAddresses;
       }
     }

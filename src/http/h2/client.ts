@@ -10,6 +10,9 @@ import { readFrame, writeFrame, buildSettingsFrame, buildWindowUpdateFrame, buil
 import { serializeBody, defaultContentType } from "../h1/encoder.js";
 import { createBodyStream, readableBody, responseTimeout } from "../body-stream.js";
 
+/** The server said with GOAWAY that it has not processed the request, so it is safe to send it again. */
+export class UnprocessedStreamError extends ProtocolError {}
+
 interface H2Stream {
   id: number;
   request: NLcURLRequest;
@@ -619,7 +622,7 @@ export class H2Client {
             if (errorCode !== 0) {
               s.reject(new ProtocolError(`HTTP/2 GOAWAY: error code ${errorCode}`, errorCode));
             } else {
-              s.reject(new ProtocolError("HTTP/2 GOAWAY: graceful shutdown", 0));
+              s.reject(new UnprocessedStreamError("HTTP/2 GOAWAY: graceful shutdown", 0));
             }
             this.removeStream(s);
           }

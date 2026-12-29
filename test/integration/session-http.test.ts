@@ -7,6 +7,7 @@ import * as http2 from "node:http2";
 import * as net from "node:net";
 import type { AddressInfo } from "node:net";
 import { text } from "node:stream/consumers";
+import * as vm from "node:vm";
 import { gunzipSync, gzipSync } from "node:zlib";
 
 import { NLcURLSession, type RequestOptions } from "../../src/core/session.js";
@@ -101,6 +102,35 @@ describe("Integration: session throwOnError with the cache", () => {
     const { session, requests } = await setup(t, cacheable, { throwOnError: true, cacheConfig: {} });
     await assert.rejects(session.get("page", { cache: "only-if-cached" }), { name: "HTTPError", statusCode: 504 });
     assert.deepEqual(requests, []);
+  });
+});
+
+describe("Integration: session maxResponseSize with the cache", () => {
+  it("refuses a cached body over the limit, and gives one that fits", { timeout: 2000 }, async (t) => {
+    const { session, requests } = await setup(t, cacheable, { cacheConfig: {} });
+    assert.equal((await session.get("page")).text(), "ok");
+    await assert.rejects(session.get("page", { maxResponseSize: 1 }), { name: "NLcURLError", code: "ERR_BODY_TOO_LARGE" });
+    assert.equal((await session.get("page", { maxResponseSize: 2 })).text(), "ok");
+    assert.deepEqual(requests, ["GET /page"]);
+  });
+});
+
+describe("Integration: session with a delay that a timer cannot hold", () => {
+  it("refuses the timeout of a DoH server", () => {
+    assert.throws(() => new NLcURLSession({ dns: { doh: { server: "https://127.0.0.1/dns-query", timeout: 2 ** 31 } } }), { code: "ERR_VALIDATION" });
+  });
+
+  it("does not retry at once when the backoff grows too long", { timeout: 2000 }, async (t) => {
+    const { session, requests } = await setup(t, (_req, res) => void res.writeHead(503).end(), { retry: { count: 2, delay: 2 ** 30, jitter: 0 } });
+    const delays: number[] = [];
+    const { setTimeout: original } = globalThis;
+    t.mock.method(globalThis, "setTimeout", ((callback: () => void, ms: number) => {
+      if (ms < 2 ** 30) return original(callback, ms);
+      delays.push(ms);
+      return setImmediate(callback);
+    }) as never);
+    assert.equal((await session.get("page")).status, 503);
+    assert.deepEqual([delays, requests.length], [[2 ** 30, 2 ** 31 - 1], 3]);
   });
 });
 
@@ -261,6 +291,14 @@ describe("Integration: session redirects to a visited URL", () => {
     assert.equal(response.status, 200);
     assert.equal(response.text(), "open");
     assert.deepEqual(requests, ["GET /gate", "GET /gate"]);
+  });
+
+  it("counts the followed redirects when the last response has no Location header", { timeout: 2000 }, async (t) => {
+    const { session, base } = await setup(t, (req, res) => void res.writeHead(302, req.url === "/start" ? { location: "/end" } : {}).end("no target"));
+    const redirected = await session.get("start", { maxRedirects: 1 });
+    assert.deepEqual([redirected.status, redirected.url, redirected.redirectCount, redirected.text()], [302, `${base}end`, 1, "no target"]);
+    const direct = await session.get("end", { maxRedirects: 0 });
+    assert.deepEqual([direct.status, direct.url, direct.redirectCount], [302, `${base}end`, 0]);
   });
 
   it("ends a real loop at maxRedirects", { timeout: 2000 }, async (t) => {
@@ -526,6 +564,43 @@ describe("Integration: session with a ReadableStream body", () => {
     });
   }
 
+  for (const [name, options] of [
+    ["without a signal", {}],
+    ["with a signal", { signal: new AbortController().signal }],
+  ] as const) {
+    it(`rejects with an Error when the stream fails with a string ${name}`, { timeout: 2000 }, async (t) => {
+      const { session, requests } = await setup(t, (_req, res) => void res.end());
+      const failing = new ReadableStream<Uint8Array>({ start: (controller) => controller.error("source failed") });
+      await assert.rejects(session.post("upload", failing, options), (err) => err instanceof Error && err.message === "source failed" && "code" in err && err.code === "ERR_UNKNOWN");
+      assert.deepEqual(requests, []);
+    });
+  }
+
+  it("rejects with the error of the stream itself when it comes from another realm", { timeout: 2000 }, async (t) => {
+    const { session } = await setup(t, (_req, res) => void res.end());
+    const foreign: unknown = vm.runInNewContext(`Object.assign(new Error("source failed"), { code: "EFOREIGN" })`);
+    assert.equal(foreign instanceof Error, false);
+    const failing = new ReadableStream<Uint8Array>({ start: (controller) => controller.error(foreign) });
+    await assert.rejects(session.post("upload", failing), (err) => err === foreign);
+  });
+
+  it("rejects with the error of a callback itself when it comes from another realm, and shows it to retryOn", { timeout: 2000 }, async (t) => {
+    const shown: unknown[] = [];
+    const retry = { count: 1, delay: 1, jitter: 0, retryOn: (err: Error | null) => shown.push(err) < 0 };
+    const hint: Handler = (_req, res) => {
+      res.writeEarlyHints({ link: "</style.css>; rel=preload" });
+      res.end();
+    };
+    const { session } = await setup(t, hint, { retry });
+    const foreign: unknown = vm.runInNewContext(`Object.assign(new Error("callback failed"), { code: "EFOREIGN" })`);
+    const fail = () => {
+      throw foreign;
+    };
+    const callbacks: RequestOptions[] = [{ onEarlyHints: fail }, { onUploadProgress: ({ percent }) => (percent === 100 ? fail() : undefined) }];
+    for (const callback of callbacks) await assert.rejects(session.post("upload", "data", callback), (err) => err === foreign);
+    assert.deepEqual([shown.length, shown.every((err) => err === foreign)], [2, true]);
+  });
+
   it("rejects when the signal aborts while the stream has no data", { timeout: 2000 }, async (t) => {
     const { session, requests } = await setup(t, (_req, res) => void res.end());
     const controller = new AbortController();
@@ -558,6 +633,64 @@ describe("Integration: session cache with a streamed response", () => {
     assert.equal(response.status, 200);
     assert.equal(await text(response.body!), "stored");
     assert.equal((await session.get("item")).text(), "stored");
+  });
+});
+
+describe("Integration: session cache with repeated header fields", () => {
+  for (const stream of [false, true]) {
+    it(`gives each value of a ${stream ? "streamed" : "buffered"} response, from the cache and after a 304`, { timeout: 2000 }, async (t) => {
+      const { session, requests } = await setup(
+        t,
+        (req, res) => {
+          if (req.headers["if-none-match"]) res.writeHead(304, ["X-Note", "three", "X-Note", "four"]);
+          else res.writeHead(200, ["ETag", '"1"', "Cache-Control", "max-age=60", "Set-Cookie", "a=1", "Set-Cookie", "b=2", "X-Note", "one", "X-Note", "two"]);
+          res.end();
+        },
+        { cacheConfig: {} },
+      );
+      await session.get("item");
+      const fields = async (options: RequestOptions) => {
+        const response = await session.get("item", { ...options, stream });
+        response.body?.resume();
+        const names = response.rawHeaders.map(([name]) => name);
+        return [response.status, response.getAll("set-cookie"), response.getAll("x-note"), names.filter((name) => /^(set-cookie|x-note)$/i.test(name))];
+      };
+      const names = ["Set-Cookie", "Set-Cookie", "X-Note", "X-Note"];
+      assert.deepEqual(await fields({}), [200, ["a=1", "b=2"], ["one", "two"], names]);
+      assert.equal(requests.length, 1);
+      assert.deepEqual(await fields({ cache: "no-cache" }), [200, ["a=1", "b=2"], ["three", "four"], names]);
+      assert.equal(requests.length, 2);
+      assert.deepEqual(await fields({}), [200, ["a=1", "b=2"], ["three", "four"], names]);
+      assert.equal(requests.length, 2);
+    });
+  }
+
+  it("gives the jar only the cookies of the 304 itself, not those of the stored response again", { timeout: 2000 }, async (t) => {
+    let update: http.OutgoingHttpHeaders = {};
+    const { session } = await setup(
+      t,
+      (req, res) => {
+        if (req.url === "/login") res.writeHead(200, { "set-cookie": ["a=new", "b=new"] });
+        else if (req.headers["if-none-match"]) res.writeHead(304, update);
+        else res.writeHead(200, { etag: '"1"', "cache-control": "max-age=0", "set-cookie": ["a=old", "b=old"] });
+        res.end();
+      },
+      { cacheConfig: {}, cookieJar: true },
+    );
+    const jar = () =>
+      session
+        .getCookies()!
+        .all()
+        .map(({ name, value }) => `${name}=${value}`)
+        .sort();
+    await session.get("page");
+    assert.deepEqual(jar(), ["a=old", "b=old"]);
+    await session.get("login");
+    assert.equal((await session.get("page")).status, 200);
+    assert.deepEqual(jar(), ["a=new", "b=new"]);
+    update = { "set-cookie": "b=304" };
+    assert.equal((await session.get("page")).status, 200);
+    assert.deepEqual(jar(), ["a=new", "b=304"]);
   });
 });
 
@@ -652,6 +785,40 @@ describe("Integration: session proxy", () => {
       const response = await session.get(`${base.replace("127.0.0.1", from)}start`, { dnsFamily: 4, ...(useOption ? { proxy: proxy.url } : {}) });
       assert.equal(response.text(), "end");
       assert.deepEqual(proxy.hosts, expected);
+    });
+  }
+
+  for (const entry of ["::1", "[::1]", "0:0:0:0:0:0:0:1", "fe80::1%eth0,::1"]) {
+    it(`is not used for an IPv6 address that NO_PROXY lists as ${entry}`, { timeout: 2000 }, async (t) => {
+      const proxy = await startProxy(t);
+      const { session } = await setup(t, () => {});
+      const server = http.createServer((_req, res) => void res.end("direct"));
+      server.listen(0, "::1");
+      await once(server, "listening");
+      t.after(() => {
+        server.close();
+        server.closeAllConnections();
+      });
+      setProxyEnv(t, { HTTP_PROXY: proxy.url, NO_PROXY: entry });
+      assert.equal((await session.get(`http://[::1]:${(server.address() as AddressInfo).port}/`)).text(), "direct");
+      assert.deepEqual(proxy.hosts, []);
+    });
+  }
+
+  for (const [url, port] of [
+    ["http://127.0.0.1:80", 80],
+    ["http://127.0.0.1", 8080],
+    ["https://127.0.0.1", 443],
+    ["socks5://127.0.0.1:80", 80],
+  ] as const) {
+    it(`is reached on port ${port} for ${url}`, { timeout: 2000 }, async (t) => {
+      const { session } = await setup(t, () => {});
+      const { mock } = t.mock.method(net.Socket.prototype, "connect", function (this: net.Socket) {
+        return this.destroy(new Error("no connection in this test"));
+      });
+      await assert.rejects(session.get("page", { proxy: url }), { name: "ProxyError" });
+      const [target] = mock.calls.map((call) => (call.arguments as unknown[]).flat().find((part) => part instanceof Object && "port" in part));
+      assert.equal((target as { port: number }).port, port);
     });
   }
 

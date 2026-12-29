@@ -57,6 +57,17 @@ export function originOf(url: string): string {
 }
 
 /**
+ * Return the port that is written in a URL. `URL.port` is empty when it is the default port of the scheme.
+ *
+ * @param {string} url - Absolute URL string.
+ * @returns {number | undefined} Port, or `undefined` if the URL has none.
+ */
+export function writtenPort(url: string): number | undefined {
+  const port = new URL(url).port || /^[^/]*\/\/[^/?#]*:(\d+)(?:[/?#]|$)/.exec(url.trim())?.[1];
+  return port ? parseInt(port, 10) : undefined;
+}
+
+/**
  * Remove the brackets that an IPv6 address has in a URL.
  *
  * @param {string} hostname - Host name of a URL.

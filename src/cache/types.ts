@@ -1,5 +1,3 @@
-import type { NLcURLResponse } from "../core/response.js";
-
 /**
  * Configuration options for the HTTP response cache.
  */
@@ -42,6 +40,8 @@ export interface CacheEntry {
   status: number;
   statusText: string;
   headers: Record<string, string>;
+  /** Header pairs with their original letter case and duplicates. The store always sets them. Without them, a response gets the entries of `headers`. */
+  rawHeaders?: Array<[string, string]>;
   body: Buffer;
   httpVersion: string;
   url: string;
@@ -63,15 +63,4 @@ export interface CacheLookupResult {
   entry?: CacheEntry;
   fresh: boolean;
   staleWhileRevalidate: boolean;
-}
-
-/**
- * Decision produced by cache evaluation, indicating whether to serve from cache,
- * attach conditional headers, or store the upcoming response.
- */
-export interface CacheDecision {
-  cachedResponse?: NLcURLResponse;
-  conditionalHeaders?: Record<string, string>;
-  shouldStore: boolean;
-  matchedEntry?: CacheEntry;
 }

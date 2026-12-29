@@ -1,5 +1,6 @@
 import * as net from "node:net";
 import { NLcURLError } from "./errors.js";
+import { FormData } from "../http/form-data.js";
 
 const VALID_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "QUERY"]);
 const VALID_HTTP_VERSIONS = new Set(["1.1", "2", "3"]);
@@ -12,6 +13,9 @@ const HEADER_VALUE_FORBIDDEN_RE = /[\x00-\x08\x0a-\x1f\x7f]/;
 
 /** Headers are sent as Latin-1, which keeps only the low byte of these characters. That byte can be a line break. */
 const HEADER_VALUE_NOT_LATIN1_RE = /[^\x00-\xff]/;
+
+/** Longest delay in milliseconds that a Node.js timer can hold. With a longer one, the timer fires at once. */
+export const MAX_TIMER_DELAY = 2147483647;
 
 /** Maximum URL length to prevent resource exhaustion. */
 const MAX_URL_LENGTH = 65535;
@@ -203,6 +207,19 @@ export function assertNonNegativeInt(value: unknown, label: string): asserts val
 }
 
 /**
+ * Asserts that a delay is not too long for a Node.js timer.
+ *
+ * @param {number | undefined} value - The delay in milliseconds.
+ * @param {string} label - A human-readable label for error messages.
+ * @throws {NLcURLError} If the delay is too long.
+ */
+export function assertTimerDelay(value: number | undefined, label: string): void {
+  if (value !== undefined && value > MAX_TIMER_DELAY) {
+    fail(`${label} must not be greater than ${MAX_TIMER_DELAY}`);
+  }
+}
+
+/**
  * Asserts that the value belongs to a predefined set of allowed values.
  *
  * @template T
@@ -219,18 +236,31 @@ export function assertEnum<T>(value: unknown, allowed: Set<T>, label: string): a
 }
 
 /**
- * Asserts that the value is a plain object (not null, not an array).
+ * Return whether an object, such as Headers or Map, keeps its entries outside its properties. They would be lost without a message.
+ * Such types inherit `entries` and `forEach`. The entries are not read, because they can be getters.
+ */
+function hidesEntries(value: object): boolean {
+  const prototype: object = Object.getPrototypeOf(value) ?? {};
+  return value instanceof FormData || ("entries" in prototype && "forEach" in prototype);
+}
+
+/** Assert that the value is an object whose entries are its properties. */
+function assertRecord(value: unknown, label: string): asserts value is Record<string, unknown> {
+  if (value === null || typeof value !== "object" || Array.isArray(value) || hidesEntries(value)) {
+    fail(`${label} must be a plain object`);
+  }
+}
+
+/**
+ * Asserts that the value is a plain object (not null, not an array, and not a type such as Headers or Map that hides its entries).
  *
  * @param {unknown} value - The value to check.
  * @param {string} label - A human-readable label for error messages.
  * @throws {NLcURLError} If the value is not a plain object.
  */
 export function assertPlainObject(value: unknown, label: string): asserts value is Record<string, unknown> {
-  if (value === null || typeof value !== "object" || Array.isArray(value)) {
-    fail(`${label} must be a plain object`);
-  }
-  const obj = value as Record<string, unknown>;
-  if (Object.hasOwn(obj, "__proto__") || Object.hasOwn(obj, "constructor") || Object.hasOwn(obj, "prototype")) {
+  assertRecord(value, label);
+  if (Object.hasOwn(value, "__proto__") || Object.hasOwn(value, "constructor") || Object.hasOwn(value, "prototype")) {
     fail(`${label} contains forbidden prototype pollution keys`);
   }
 }
@@ -273,6 +303,7 @@ export function validateTimeout(timeout: unknown): void {
     if (!Number.isFinite(timeout) || timeout <= 0) {
       fail("timeout must be a positive finite number");
     }
+    assertTimerDelay(timeout, "timeout");
     return;
   }
   if (typeof timeout === "object" && !Array.isArray(timeout)) {
@@ -282,6 +313,7 @@ export function validateTimeout(timeout: unknown): void {
         if (typeof obj[key] !== "number" || !Number.isFinite(obj[key]) || obj[key] <= 0) {
           fail(`timeout.${key} must be a positive finite number`);
         }
+        assertTimerDelay(obj[key], `timeout.${key}`);
       }
     }
     return;
@@ -327,6 +359,9 @@ export function validateRequest(input: Record<string, unknown>): void {
   if (input["headers"] !== undefined && input["headers"] !== null) {
     assertPlainObject(input["headers"], "headers");
   }
+  if (input["params"] !== undefined && input["params"] !== null) {
+    assertRecord(input["params"], "params");
+  }
   if (input["httpVersion"] !== undefined) {
     assertEnum(input["httpVersion"], VALID_HTTP_VERSIONS, "httpVersion");
   }
@@ -335,6 +370,9 @@ export function validateRequest(input: Record<string, unknown>): void {
   }
   if (input["maxRedirects"] !== undefined) {
     assertNonNegativeInt(input["maxRedirects"], "maxRedirects");
+  }
+  if (input["maxResponseSize"] !== undefined && input["maxResponseSize"] !== Infinity) {
+    assertNonNegativeInt(input["maxResponseSize"], "maxResponseSize");
   }
   validateTimeout(input["timeout"]);
   validateBody(input["body"]);
@@ -368,6 +406,9 @@ export function validateSessionConfig(config: Record<string, unknown>): void {
   if (config["maxRedirects"] !== undefined) {
     assertNonNegativeInt(config["maxRedirects"], "maxRedirects");
   }
+  if (config["maxResponseSize"] !== undefined && config["maxResponseSize"] !== Infinity) {
+    assertNonNegativeInt(config["maxResponseSize"], "maxResponseSize");
+  }
   validateTimeout(config["timeout"]);
   if (config["impersonate"] !== undefined && config["impersonate"] !== null) {
     assertNonEmptyString(config["impersonate"], "impersonate");
@@ -392,11 +433,13 @@ export function validateRetryConfig(config: Record<string, unknown>): void {
   }
   if (config["delay"] !== undefined) {
     assertPositiveNumber(config["delay"], "retry.delay");
+    assertTimerDelay(config["delay"], "retry.delay");
   }
   if (config["jitter"] !== undefined) {
     if (typeof config["jitter"] !== "number" || !Number.isFinite(config["jitter"]) || config["jitter"] < 0) {
       fail("retry.jitter must be a non-negative finite number");
     }
+    assertTimerDelay(config["jitter"], "retry.jitter");
   }
   if (config["backoff"] !== undefined) {
     assertEnum(config["backoff"], VALID_BACKOFF, "retry.backoff");

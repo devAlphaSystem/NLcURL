@@ -6,8 +6,10 @@
  */
 import { describe, it } from "node:test";
 import { strict as assert } from "node:assert";
+import { runInNewContext } from "node:vm";
 import { NLcURLError } from "../../src/core/errors.js";
-import { isPrivateIP, validateUrlSafety, validateHeaderName, validateHeaderValue, assertNonEmptyString, assertPositiveNumber, assertNonNegativeInt, assertEnum, assertPlainObject, validateUrl, validateTimeout, validateRequest, validateRetryConfig, validateRateLimitConfig } from "../../src/core/validation.js";
+import { FormData } from "../../src/http/form-data.js";
+import { isPrivateIP, validateUrlSafety, validateHeaderName, validateHeaderValue, assertNonEmptyString, assertPositiveNumber, assertNonNegativeInt, assertEnum, assertPlainObject, validateUrl, validateTimeout, validateRequest, validateSessionConfig, validateRetryConfig, validateRateLimitConfig } from "../../src/core/validation.js";
 
 describe("validateUrlSafety", () => {
   it("allows standard HTTPS URLs", () => {
@@ -280,6 +282,72 @@ describe("assertPlainObject", () => {
     assert.throws(() => assertPlainObject([], "test"), NLcURLError);
   });
 
+  it("throws for built-in types whose entries are not properties", () => {
+    for (const value of [new Headers({ a: "1" }), new Map([["a", "1"]]), new Map([[Object.create(null), "1"]]), runInNewContext("new Map([['a', '1']])"), new URLSearchParams("a=1")]) {
+      assert.throws(() => assertPlainObject(value, "headers"), { code: "ERR_VALIDATION", message: "headers must be a plain object" });
+    }
+  });
+
+  it("passes for a tagged object that has its entries as properties, as header classes of other libraries do", () => {
+    for (const tag of ["OtherHeaders", "Headers"]) assert.doesNotThrow(() => assertPlainObject({ accept: "text/plain", [Symbol.toStringTag]: tag }, "headers"));
+  });
+
+  it("passes for a header class that keeps its entries as properties, and does not read them", () => {
+    class RecordHeaders {
+      [name: string]: unknown;
+      *[Symbol.iterator]() {
+        yield* Object.entries(this);
+      }
+    }
+    const live = Object.defineProperty(new RecordHeaders(), "x-id", { enumerable: true, get: () => assert.fail("the value was read") });
+    for (const headers of [new RecordHeaders(), live]) assert.doesNotThrow(() => assertPlainObject(headers, "headers"));
+  });
+
+  it("refuses a type that hides its entries also when it has other properties", () => {
+    class Tagged extends Map<string, string> {
+      override get [Symbol.toStringTag]() {
+        return "Tagged";
+      }
+    }
+    for (const value of [new Headers({ a: "1" }), new Map([["a", "1"]]), new Tagged([["a", "1"]]), new URLSearchParams("a=1"), new Set(["a"]), new FormData().append("a", "1")]) {
+      assert.throws(() => assertPlainObject(Object.assign(value, { source: "client" }), "headers"), { code: "ERR_VALIDATION", message: "headers must be a plain object" });
+    }
+  });
+
+  it("refuses a type that hides its entries also when it is empty, because entries can be added later", () => {
+    for (const value of [new Headers(), new Map(), new URLSearchParams(), Object.assign(new Headers(), { source: "client" })]) {
+      assert.throws(() => assertPlainObject(value, "headers"), { code: "ERR_VALIDATION", message: "headers must be a plain object" });
+    }
+  });
+
+  it("refuses a type that hides its entries also when some of them have a property with the same name", () => {
+    const hidden = Object.defineProperty(new URLSearchParams("q=A"), "q", { value: "A" });
+    for (const params of [hidden, Object.assign(new URLSearchParams("q=A"), { q: "B" })]) {
+      assert.throws(() => validateRequest({ params }), { code: "ERR_VALIDATION", message: "params must be a plain object" });
+    }
+  });
+
+  it("passes for an object whose Symbol.iterator is no function", () => {
+    assert.doesNotThrow(() => assertPlainObject({ accept: "text/plain", [Symbol.iterator]: undefined }, "headers"));
+  });
+
+  it("refuses URLSearchParams as the params of a request", () => {
+    assert.throws(() => validateRequest({ params: new URLSearchParams("a=1") }), { code: "ERR_VALIDATION", message: "params must be a plain object" });
+    for (const params of [undefined, null, {}, { a: 1 }, { constructor: "builder", prototype: "two" }]) assert.doesNotThrow(() => validateRequest({ params }));
+  });
+
+  it("passes for an object without a prototype and for a class instance", () => {
+    assert.doesNotThrow(() => assertPlainObject(Object.assign(Object.create(null), { key: "value" }), "test"));
+    assert.doesNotThrow(() =>
+      assertPlainObject(
+        new (class {
+          key = "value";
+        })(),
+        "test",
+      ),
+    );
+  });
+
   it("throws for non-objects", () => {
     assert.throws(() => assertPlainObject("string", "test"), NLcURLError);
     assert.throws(() => assertPlainObject(42, "test"), NLcURLError);
@@ -350,6 +418,16 @@ describe("validateTimeout", () => {
     assert.throws(() => validateTimeout(Infinity), NLcURLError);
   });
 
+  it("accepts the longest delay of a timer and rejects a longer one", () => {
+    const longest = 2 ** 31 - 1;
+    assert.doesNotThrow(() => validateTimeout(longest));
+    assert.throws(() => validateTimeout(longest + 1), { code: "ERR_VALIDATION", message: /^timeout must/ });
+    for (const key of ["connect", "tls", "response", "total"]) {
+      assert.doesNotThrow(() => validateTimeout({ [key]: longest }));
+      assert.throws(() => validateTimeout({ [key]: longest + 1 }), { code: "ERR_VALIDATION", message: new RegExp(`^timeout\\.${key} must`) });
+    }
+  });
+
   it("accepts TimeoutConfig object with valid fields", () => {
     assert.doesNotThrow(() => validateTimeout({ connect: 5000, tls: 3000 }));
   });
@@ -363,6 +441,18 @@ describe("validateTimeout", () => {
     assert.throws(() => validateTimeout([5000]), NLcURLError);
     assert.throws(() => validateTimeout("5000"), NLcURLError);
   });
+});
+
+describe("maxResponseSize", () => {
+  for (const [name, validate] of [
+    ["a request", validateRequest],
+    ["a session", validateSessionConfig],
+  ] as const) {
+    it(`must be a whole number of bytes or Infinity in ${name}`, () => {
+      for (const maxResponseSize of [undefined, 0, 1024, Infinity]) assert.doesNotThrow(() => validate({ maxResponseSize }));
+      for (const maxResponseSize of [-1, NaN, 1.5, "1024"]) assert.throws(() => validate({ maxResponseSize }), { code: "ERR_VALIDATION" });
+    });
+  }
 });
 
 describe("validateRetryConfig", () => {
@@ -381,6 +471,12 @@ describe("validateRetryConfig", () => {
   it("rejects non-positive delay", () => {
     assert.throws(() => validateRetryConfig({ delay: 0 }), NLcURLError);
     assert.throws(() => validateRetryConfig({ delay: -100 }), NLcURLError);
+  });
+
+  it("rejects a delay or jitter that a timer cannot hold", () => {
+    assert.doesNotThrow(() => validateRetryConfig({ delay: 2 ** 31 - 1, jitter: 2 ** 31 - 1 }));
+    assert.throws(() => validateRetryConfig({ delay: 2 ** 31 }), { code: "ERR_VALIDATION" });
+    assert.throws(() => validateRetryConfig({ jitter: 2 ** 31 }), { code: "ERR_VALIDATION" });
   });
 
   it("rejects invalid backoff strategy", () => {

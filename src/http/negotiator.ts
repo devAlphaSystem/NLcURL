@@ -4,13 +4,14 @@ import type { ITLSEngine, TLSSocket, TLSConnectOptions, TLSOptions } from "../tl
 import { NodeTLSEngine } from "../tls/node-engine.js";
 import { refuseRevocationLists, StealthTLSEngine } from "../tls/stealth/engine.js";
 import { TLSSessionCache } from "../tls/session-cache.js";
-import { bareHost, certificateHost, originOf } from "../utils/url.js";
+import { bareHost, certificateHost, originOf, writtenPort } from "../utils/url.js";
 import { transportKey } from "../utils/connection-key.js";
 import { supportsZstd, sanitizeAcceptEncoding } from "../utils/encoding.js";
 import { happyEyeballsConnect } from "../utils/happy-eyeballs.js";
 import { ConnectionPool, sessionClosed, type PoolOptions } from "./pool.js";
 import { shortenTimeout } from "./body-stream.js";
 import { sendH1Request, sendH1StreamingRequest } from "./h1/client.js";
+import { UnprocessedStreamError } from "./h2/client.js";
 import type { NLcURLRequest, RequestTimings } from "../core/request.js";
 import { NLcURLResponse } from "../core/response.js";
 import { AbortError, NLcURLError, ProtocolError, TLSError } from "../core/errors.js";
@@ -45,6 +46,9 @@ export interface NegotiatorOptions {
 
 /** Status codes that the session follows when the response has a Location header. */
 export const REDIRECT_STATUSES: ReadonlySet<number> = new Set([301, 302, 303, 307, 308]);
+
+/** Methods that may be sent again when the server may have processed the request already (RFC 9110 section 9.2.2). */
+const IDEMPOTENT_METHODS: ReadonlySet<string> = new Set(["GET", "HEAD", "OPTIONS", "PUT", "DELETE", "QUERY"]);
 
 /** HTTP protocol negotiator managing TLS, connection pooling, and ALPN selection. */
 export class ProtocolNegotiator {
@@ -167,7 +171,8 @@ export class ProtocolNegotiator {
       } catch (err) {
         if (err instanceof AbortError) throw err;
         this.pool.retire(poolEntry);
-        if (!isRetry && err instanceof ProtocolError && err.errorCode === 0) {
+        const repeatable = err instanceof UnprocessedStreamError || IDEMPOTENT_METHODS.has(request.method ?? "GET");
+        if (!isRetry && repeatable && err instanceof ProtocolError && err.errorCode === 0) {
           return this._send(request, options, true);
         }
         throw err;
@@ -302,7 +307,7 @@ export class ProtocolNegotiator {
         const tunnelSocket = await httpProxyConnect(
           {
             host: proxyUrl.hostname,
-            port: parseInt(proxyUrl.port, 10) || (scheme === "https" ? 443 : 8080),
+            port: writtenPort(request.proxy) || (scheme === "https" ? 443 : 8080),
             auth: proxyAuth,
             timeout: tcpTimeout,
             signal: request.signal,

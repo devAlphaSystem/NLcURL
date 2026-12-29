@@ -159,9 +159,10 @@ describe("Response headers and metadata", { timeout: LIVE_TIMEOUT }, () => {
     const resp = await get("https://httpbin.org/get");
     assertOk(resp);
 
-    if (resp.timing) {
-      assert.ok(typeof resp.timing === "object");
+    for (const phase of ["dns", "connect", "tls", "firstByte", "total"] as const) {
+      assert.ok(resp.timings[phase] >= 0, `Expected a time for ${phase}, got: ${resp.timings[phase]}`);
     }
+    assert.ok(resp.timings.total > 0, "Expected total timing > 0");
   });
 
   it("returns correct HTTP version", async () => {

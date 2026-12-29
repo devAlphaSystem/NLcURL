@@ -3,7 +3,7 @@ import { createCipheriv, createDecipheriv, type CipherGCMTypes } from "node:cryp
 import { Duplex } from "node:stream";
 import type { ITLSEngine, TLSConnectOptions, TLSConnectionInfo, TLSSocket } from "../types.js";
 import type { BrowserProfile } from "../../fingerprints/types.js";
-import { NLcURLError, TLSError } from "../../core/errors.js";
+import { NLcURLError, TLSError, toError } from "../../core/errors.js";
 import { performHandshake, type HandshakeResult } from "./handshake.js";
 import { wrapEncryptedRecord, unwrapEncryptedRecord, readRecord, writeRecord, type AEADAlgorithm, type TLSRecord } from "./record-layer.js";
 import { RecordType, ProtocolVersion, HandshakeType, ExtensionType } from "../constants.js";
@@ -95,7 +95,7 @@ class StealthTLSStream extends Duplex {
       } while (offset < chunk.length);
       this.rawSocket.write(Buffer.concat(records), callback);
     } catch (err) {
-      callback(err instanceof Error ? err : new Error(String(err)));
+      callback(toError(err));
     }
   }
 
@@ -224,7 +224,7 @@ class StealthTLSStream extends Duplex {
         }
       }
     } catch (err) {
-      this.destroy(err instanceof Error ? err : new Error(String(err)));
+      this.destroy(toError(err));
     }
   }
 
@@ -247,7 +247,7 @@ class StealthTLSStream extends Duplex {
           }
         }
       } catch (err) {
-        this.destroy(err instanceof Error ? err : new Error(String(err)));
+        this.destroy(toError(err));
         return;
       }
     } else if (record.type === RecordType.ALERT) {

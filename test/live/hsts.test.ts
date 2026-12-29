@@ -156,7 +156,7 @@ describe("HSTS with session integration", { timeout: LIVE_TIMEOUT }, () => {
     "session accumulates HSTS policies from multiple hosts",
     skipIfTlsBroken(async () => {
       const session = createSession({
-        hsts: true,
+        hsts: { enabled: true },
         impersonate: "chrome136",
         stealth: true,
         insecure: true,
@@ -170,6 +170,11 @@ describe("HSTS with session integration", { timeout: LIVE_TIMEOUT }, () => {
 
       assert.ok(resp1.status >= 200 && resp1.status < 400);
       assert.ok(resp2.status >= 200 && resp2.status < 400);
+
+      const policies = session.getHSTS();
+      assert.ok(policies, "HSTS store should exist");
+      assert.ok(policies.isSecure("github.com"), "github.com should be HSTS-secured");
+      assert.equal(policies.isSecure(new URL(resp2.url).hostname), resp2.headers["strict-transport-security"] !== undefined, "Google should be HSTS-secured if it sends the header");
     }),
   );
 });

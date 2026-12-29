@@ -6,7 +6,7 @@ import { NodeTLSEngine } from "../tls/node-engine.js";
 import { StealthTLSEngine } from "../tls/stealth/engine.js";
 import { getProfile } from "../fingerprints/database.js";
 import { NLcURLError, AbortError, ConnectionError } from "../core/errors.js";
-import { validateWebSocketUrl } from "../core/validation.js";
+import { assertPlainObject, assertTimerDelay, validateWebSocketUrl } from "../core/validation.js";
 import { bareHost, certificateHost } from "../utils/url.js";
 import { encodeFrame, FrameParser, Opcode, WebSocketProtocolError, generateWebSocketKey, computeAcceptKey, type WebSocketFrame } from "./frame.js";
 import { buildDeflateOffer, parseDeflateResponse, PerMessageDeflate } from "./permessage-deflate.js";
@@ -84,11 +84,14 @@ export class WebSocketClient extends EventEmitter {
   private fragmentSize = 0;
   private fragmentCompressed = false;
   private static readonly MAX_FRAGMENT_SIZE = 64 * 1024 * 1024;
+  /** Time in milliseconds that the server has to answer the close frame. */
+  private static readonly CLOSE_TIMEOUT = 30_000;
   private deflate: PerMessageDeflate | null = null;
   /** Frames wait while a message is being decompressed, so that events keep the order of the frames. */
   private decompressing = false;
   private readonly connectAbort = new AbortController();
   private closeReported = false;
+  private closeTimer: ReturnType<typeof setTimeout> | undefined;
 
   /**
    * Create a new WebSocket connection.
@@ -99,11 +102,12 @@ export class WebSocketClient extends EventEmitter {
   constructor(url: string, options: WebSocketOptions = {}) {
     super();
     validateWebSocketUrl(url);
+    assertTimerDelay(options.timeout, "timeout");
+    if (options.headers) assertPlainObject(options.headers, "headers");
     this.url = url;
 
     this.connect(url, options).catch((err) => {
-      this.socket?.destroy();
-      this.state = "closed";
+      this.finish();
       if (this.connectAbort.signal.aborted) {
         this.reportClose(1006, "Closed before the connection was established");
       } else {
@@ -164,6 +168,7 @@ export class WebSocketClient extends EventEmitter {
   /**
    * Initiate a graceful close handshake. While connecting, cancel the connection instead:
    * "close" fires with code 1006, and "open" and "error" do not fire.
+   * If the server does not answer within 30 seconds, the connection ends and "close" fires with code 1006.
    *
    * @param {number} [code] - Close status code (default `1000`).
    * @param {string} [reason] - Human-readable close reason.
@@ -183,6 +188,7 @@ export class WebSocketClient extends EventEmitter {
     this.state = "closing";
 
     this.sendClose(code, reason);
+    this.closeTimer = setTimeout(() => this.socket!.destroy(), WebSocketClient.CLOSE_TIMEOUT);
   }
 
   private sendClose(code: number, reason: string): void {
@@ -219,6 +225,7 @@ export class WebSocketClient extends EventEmitter {
   /** Release the connection. No event of the server is reported after this. */
   private finish(): void {
     this.state = "closed";
+    clearTimeout(this.closeTimer);
     this.socket?.destroy();
     this.deflate?.close();
   }

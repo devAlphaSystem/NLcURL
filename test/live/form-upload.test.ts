@@ -20,8 +20,8 @@ describe("Multipart form-data uploads", { timeout: LIVE_TIMEOUT }, () => {
     });
     assertOk(resp, "httpbin FormData simple text");
     const json = resp.json() as { form: Record<string, string> };
-    assert.equal(json.form.username, "testuser");
-    assert.equal(json.form.message, "Hello from NLcURL live tests!");
+    assert.equal(json.form["username"], "testuser");
+    assert.equal(json.form["message"], "Hello from NLcURL live tests!");
   });
 
   it("sends multiple fields and a file attachment", async () => {
@@ -43,10 +43,10 @@ describe("Multipart form-data uploads", { timeout: LIVE_TIMEOUT }, () => {
       form: Record<string, string>;
       files: Record<string, string>;
     };
-    assert.equal(json.form.field1, "value1");
-    assert.equal(json.form.field2, "value2");
-    assert.ok(json.files.file, "File should be present");
-    assert.ok(json.files.file.includes("file content here"));
+    assert.equal(json.form["field1"], "value1");
+    assert.equal(json.form["field2"], "value2");
+    assert.ok(json.files["file"], "File should be present");
+    assert.ok(json.files["file"].includes("file content here"));
   });
 
   it("sends a binary file attachment", async () => {
@@ -64,7 +64,7 @@ describe("Multipart form-data uploads", { timeout: LIVE_TIMEOUT }, () => {
     assertOk(resp);
 
     const json = resp.json() as { files: Record<string, string> };
-    assert.ok(json.files.image, "Image file should be uploaded");
+    assert.ok(json.files["image"], "Image file should be uploaded");
   });
 
   it("content-type header includes boundary", async () => {
@@ -83,9 +83,9 @@ describe("URL-encoded form bodies", { timeout: LIVE_TIMEOUT }, () => {
     assertOk(resp);
 
     const json = resp.json() as { form: Record<string, string> };
-    assert.equal(json.form.key1, "value1");
-    assert.equal(json.form.key2, "value2");
-    assert.equal(json.form.special, "&=?");
+    assert.equal(json.form["key1"], "value1");
+    assert.equal(json.form["key2"], "value2");
+    assert.equal(json.form["special"], "&=?");
   });
 });
 
@@ -97,14 +97,14 @@ describe("Large body uploads", { timeout: LIVE_TIMEOUT }, () => {
       value: Math.random(),
     }));
 
-    const resp = await post("https://httpbin.org/post", largeArray);
+    const resp = await post("https://httpbin.org/post", { items: largeArray });
     assertOk(resp);
 
-    const json = resp.json() as { json: typeof largeArray };
+    const json = resp.json() as { json: { items: typeof largeArray } };
     assert.ok(json.json, "JSON body should be echoed back");
-    assert.equal(json.json.length, 500);
-    assert.equal(json.json[0]!.id, 0);
-    assert.equal(json.json[499]!.id, 499);
+    assert.equal(json.json.items.length, 500);
+    assert.equal(json.json.items[0]!.id, 0);
+    assert.equal(json.json.items[499]!.id, 499);
   });
 
   it("sends a large string body", async () => {

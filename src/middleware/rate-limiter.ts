@@ -1,4 +1,4 @@
-import { validateRateLimitConfig } from "../core/validation.js";
+import { MAX_TIMER_DELAY, validateRateLimitConfig } from "../core/validation.js";
 
 /** Configuration for the token-bucket rate limiter. */
 export interface RateLimitConfig {
@@ -52,7 +52,7 @@ export class RateLimiter {
   private scheduleDrain(): void {
     if (this.drainTimer) return;
     const elapsed = Date.now() - this.lastRefill;
-    const waitMs = Math.max(1, this.windowMs - elapsed);
+    const waitMs = Math.min(MAX_TIMER_DELAY, Math.max(1, this.windowMs - elapsed));
     this.drainTimer = setTimeout(() => {
       this.drainTimer = null;
       this.drain();

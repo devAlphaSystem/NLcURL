@@ -15,23 +15,28 @@ import { LIVE_TIMEOUT, SLOW_TIMEOUT, get } from "./helpers.js";
 describe("WebSocket echo test", { timeout: SLOW_TIMEOUT }, () => {
   it("connects to a WSS echo server and exchanges messages", async () => {
     const ws = new WebSocketClient("wss://echo.websocket.events/");
+    const greetings: string[] = [];
 
     const result = await new Promise<{ received: string; protocol: string }>((resolve, reject) => {
       const timeout = setTimeout(() => {
         ws.close(1000, "timeout");
-        reject(new Error("WebSocket timed out"));
+        reject(new Error(`No echo from the WebSocket server, only: ${JSON.stringify(greetings)}`));
       }, 15_000);
 
       let opened = false;
 
       ws.on("open", () => {
         opened = true;
-        ws.send("hello from nlcurl");
+        ws.sendText("hello from nlcurl");
       });
 
       ws.on("message", (data: string | Buffer, isBinary: boolean) => {
-        clearTimeout(timeout);
         const text = typeof data === "string" ? data : data.toString("utf8");
+        if (!text.includes("hello from nlcurl")) {
+          greetings.push(text);
+          return;
+        }
+        clearTimeout(timeout);
         ws.close(1000, "done");
         resolve({ received: text, protocol: ws.protocol });
       });
@@ -47,7 +52,7 @@ describe("WebSocket echo test", { timeout: SLOW_TIMEOUT }, () => {
     });
 
     if (result.received !== "SKIP") {
-      assert.ok(result.received.includes("hello from nlcurl") || result.received.length > 0, `Expected echoed message, got: "${result.received}"`);
+      assert.equal(result.received, "hello from nlcurl");
     }
   });
 
@@ -114,30 +119,36 @@ describe("WebSocket binary data", { timeout: SLOW_TIMEOUT }, () => {
     const ws = new WebSocketClient("wss://echo.websocket.events/");
     const binaryData = Buffer.from([0x00, 0x01, 0x02, 0xff, 0xfe, 0xfd]);
 
-    const received = await new Promise<Buffer | null>((resolve) => {
+    const received = await new Promise<Buffer | null>((resolve, reject) => {
+      let opened = false;
+
       const timeout = setTimeout(() => {
         ws.close(1000, "timeout");
-        resolve(null);
+        if (opened) reject(new Error("No binary message from the WebSocket server"));
+        else resolve(null);
       }, 10_000);
 
       ws.on("open", () => {
-        ws.send(binaryData);
+        opened = true;
+        ws.sendBinary(binaryData);
       });
 
       ws.on("message", (data: string | Buffer, isBinary: boolean) => {
+        if (!isBinary) return;
         clearTimeout(timeout);
         ws.close(1000, "done");
         resolve(Buffer.isBuffer(data) ? data : Buffer.from(data));
       });
 
-      ws.on("error", () => {
+      ws.on("error", (err: Error) => {
         clearTimeout(timeout);
-        resolve(null);
+        if (opened) reject(err);
+        else resolve(null);
       });
     });
 
     if (received) {
-      assert.ok(received.length > 0, "Expected non-empty binary response");
+      assert.deepEqual(received, binaryData);
     }
   });
 });

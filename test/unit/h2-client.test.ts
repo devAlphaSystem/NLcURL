@@ -21,9 +21,11 @@ async function connect(t: TestContext, onStream: (stream: http2.ServerHttp2Strea
   const sockets: net.Socket[] = [];
   server.on("connection", (socket) => sockets.push(socket));
   server.on("sessionError", () => {});
-  server.on("stream", (stream, headers) => {
-    stream.on("error", () => {});
-    onStream(stream, headers);
+  server.on("session", (session) => {
+    session.on("stream", (stream, headers) => {
+      stream.on("error", () => {});
+      onStream(stream, headers);
+    });
   });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");

@@ -31,6 +31,20 @@ describe("HttpResponseParser status rules", () => {
   }
 });
 
+describe("HttpResponseParser folded header lines", () => {
+  it("continue the last value of a repeated field, and keep the earlier values", () => {
+    const parser = new HttpResponseParser("GET");
+    parser.feed(Buffer.from("HTTP/1.1 200 OK\r\nX-A: one\r\nX-A: two\r\n folded\r\nX-B: three\r\n\tfolded\r\nContent-Length: 0\r\n\r\n"));
+    const { headers, rawHeaders } = parser.getResult();
+    assert.deepEqual([headers.get("x-a"), headers.get("x-b")], ["one, two folded", "three folded"]);
+    assert.deepEqual(rawHeaders.slice(0, 3), [
+      ["X-A", "one"],
+      ["X-A", "two folded"],
+      ["X-B", "three folded"],
+    ]);
+  });
+});
+
 describe("HttpResponseParser chunked trailers", () => {
   const response = Buffer.from("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nx-t: 1\r\netag: 2\r\n\r\n");
 
@@ -51,6 +65,24 @@ describe("HttpResponseParser chunked trailers", () => {
       }
     });
   }
+
+  it("refuses a chunk size that is too large to count, also when the body is streamed", () => {
+    for (const size of ["20000000000001", "f".repeat(300)]) {
+      const parser = new HttpResponseParser("GET");
+      parser.onBodyChunk = () => assert.fail("no data must be passed on");
+      assert.throws(() => parser.feed(Buffer.from(`HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n${size}\r\ndata`)), /Invalid chunk size/);
+    }
+  });
+
+  it("passes on the data of a chunk before the chunk is complete", () => {
+    const parser = new HttpResponseParser("GET");
+    const chunks: string[] = [];
+    parser.onBodyChunk = (chunk) => chunks.push(chunk.toString());
+    parser.feed(Buffer.from("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\na\r\nhello"));
+    assert.deepEqual(chunks, ["hello"]);
+    assert.equal(parser.feed(Buffer.from("world\r\n0\r\n\r\n")), true);
+    assert.deepEqual(chunks, ["hello", "world"]);
+  });
 
   it("reports parsed headers when the first read ends inside the trailers", () => {
     const parser = new HttpResponseParser("GET");
@@ -96,4 +128,31 @@ describe("HttpResponseParser size limits", () => {
     assert.equal(parser.feed(oversized), false);
     assert.equal(parser.headersParsed, true);
   });
+
+  const mebibyte = Buffer.alloc(1024 * 1024);
+  for (const [name, head, part, end] of [
+    ["a chunked body", "Transfer-Encoding: chunked\r\n", Buffer.concat([Buffer.from("100000\r\n"), mebibyte, Buffer.from("\r\n")]), "0\r\n\r\n"],
+    ["one chunk", `Transfer-Encoding: chunked\r\n\r\n${(129 * mebibyte.length).toString(16)}`, mebibyte, "\r\n0\r\n\r\n"],
+    ["a body that ends with the connection", "", mebibyte, ""],
+  ] as const) {
+    /** Feed 129 MiB of body. */
+    const feedBody = (parser: HttpResponseParser) => {
+      parser.feed(Buffer.from(`HTTP/1.1 200 OK\r\n${head}\r\n`));
+      for (let i = 0; i < 129; i++) parser.feed(part);
+      if (end) parser.feed(Buffer.from(end));
+      else parser.connectionClosed();
+    };
+
+    it(`refuses ${name} over the limit when it is buffered`, () => {
+      assert.throws(() => feedBody(new HttpResponseParser("GET")), BODY_LIMIT_ERROR);
+    });
+
+    it(`passes on ${name} over the limit when it is streamed`, () => {
+      const parser = new HttpResponseParser("GET");
+      let received = 0;
+      parser.onBodyChunk = (chunk) => (received += chunk.length);
+      feedBody(parser);
+      assert.deepEqual([parser.isComplete, received], [true, 129 * mebibyte.length]);
+    });
+  }
 });

@@ -20,7 +20,7 @@ describe("Session state persistence", { timeout: LIVE_TIMEOUT }, () => {
       const resp = await session.get("https://httpbin.org/cookies");
       assertOk(resp);
       const json = resp.json() as { cookies: Record<string, string> };
-      assert.equal(json.cookies.session_test, "hello123");
+      assert.equal(json.cookies["session_test"], "hello123");
     } finally {
       session.close();
     }
@@ -42,11 +42,11 @@ describe("Session state persistence", { timeout: LIVE_TIMEOUT }, () => {
       const cookies1 = (resp1.json() as { cookies: Record<string, string> }).cookies;
       const cookies2 = (resp2.json() as { cookies: Record<string, string> }).cookies;
 
-      assert.equal(cookies1.s1key, "s1val");
-      assert.ok(!cookies1.s2key, "Session 1 should not have session 2 cookies");
+      assert.equal(cookies1["s1key"], "s1val");
+      assert.ok(!cookies1["s2key"], "Session 1 should not have session 2 cookies");
 
-      assert.equal(cookies2.s2key, "s2val");
-      assert.ok(!cookies2.s1key, "Session 2 should not have session 1 cookies");
+      assert.equal(cookies2["s2key"], "s2val");
+      assert.ok(!cookies2["s1key"], "Session 2 should not have session 1 cookies");
     } finally {
       session1.close();
       session2.close();

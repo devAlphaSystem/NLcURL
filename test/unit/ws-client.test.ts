@@ -4,7 +4,7 @@ import { execFile } from "node:child_process";
 import { once } from "node:events";
 import * as http from "node:http";
 import * as https from "node:https";
-import * as dns from "node:dns";
+import dns from "node:dns";
 import * as net from "node:net";
 import type { AddressInfo } from "node:net";
 import type { Duplex } from "node:stream";
@@ -193,6 +193,11 @@ describe("WebSocketClient with invalid data from the server", () => {
     assert.deepEqual(lines, ["ERR_WS_PROTOCOL", "from error", "1007"]);
   });
 
+  it("does not keep the process alive after close() when the connection has ended", { timeout: 5000 }, async (t) => {
+    const lines = await printedBy(t, `client.on("open", () => client.close()); client.on("close", (code) => console.log(String(code)));`, []);
+    assert.deepEqual(lines, ["1006"]);
+  });
+
   it("still refuses reserved codes in close()", { timeout: 2000 }, async () => {
     await withCompressedConnection(async (client) => {
       for (const code of [1002, 1007, 1009]) assert.throws(() => client.close(code), { code: "ERR_WS_INVALID_CLOSE_CODE" });
@@ -318,6 +323,20 @@ for (const [name, secure, options] of [
       });
     }
 
+    it("ends the connection 30 seconds after close() when the server does not answer", { timeout: 2000 }, async (t) => {
+      const { client, events, closed } = await connect(t, accept);
+      await once(client, "open");
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      client.close();
+      t.mock.timers.tick(29_999);
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.deepEqual([client.state, events], ["closing", ["open"]]);
+      const ended = closeOf(client);
+      t.mock.timers.tick(1);
+      await Promise.all([closed, ended]);
+      assert.deepEqual([client.state, events], ["closed", ["open", 1006]]);
+    });
+
     it("stays open when it is quiet for longer than the timeout", { timeout: 2000 }, async (t) => {
       const { client, events } = await connect(t, accept, { timeout: 100 });
       await once(client, "open");
@@ -364,7 +383,7 @@ for (const [name, secure, options] of [
     }
 
     it("can be cancelled during the DNS lookup, and its timeout covers the lookup", { timeout: 2000 }, async (t) => {
-      const lookup = t.mock.method(dns.default, "lookup", () => {});
+      const lookup = t.mock.method(dns, "lookup", () => {});
       const url = `${secure ? "wss" : "ws"}://example.test/`;
       const cancelled = new WebSocketClient(url, options);
       const events = record(cancelled);
@@ -379,6 +398,19 @@ for (const [name, secure, options] of [
     });
   });
 }
+
+describe("WebSocketClient with a timeout that a timer cannot hold", () => {
+  it("is refused at once", () => {
+    assert.throws(() => new WebSocketClient("ws://127.0.0.1:1/", { timeout: 2147483648 }), { code: "ERR_VALIDATION" });
+  });
+});
+
+describe("WebSocketClient with a Headers object", () => {
+  it("is refused at once instead of connecting without the headers", () => {
+    const headers = new Headers({ authorization: "Bearer token" }) as unknown as Record<string, string>;
+    assert.throws(() => new WebSocketClient("ws://127.0.0.1:1/", { headers }), { code: "ERR_VALIDATION", message: "headers must be a plain object" });
+  });
+});
 
 describe("WebSocketClient with an IPv6 address", () => {
   for (const [scheme, origin, options] of [
@@ -397,7 +429,7 @@ describe("WebSocketClient with an IPv6 address", () => {
       server.listen(0, "::1");
       await once(server, "listening");
       t.after(() => server.close());
-      const lookup = t.mock.method(dns.default, "lookup");
+      const lookup = t.mock.method(dns, "lookup");
       const host = `[::1]:${(server.address() as AddressInfo).port}`;
       const client = new WebSocketClient(`${scheme}://${host}/`, options);
       await once(client, "open");

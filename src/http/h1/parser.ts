@@ -41,6 +41,10 @@ export class HttpResponseParser {
   private isChunked = false;
   private bodyChunks: Buffer[] = [];
   private bodyBytesRead = 0;
+  /** Bytes of data that the current chunk still has. */
+  private chunkDataLeft = 0;
+  /** Whether the line end after the data of a chunk is expected. */
+  private inChunkEnd = false;
   private result: ParsedResponse | null = null;
 
   /** Callback for body chunks during incremental parsing. */
@@ -206,9 +210,10 @@ export class HttpResponseParser {
 
       if ((line.startsWith(" ") || line.startsWith("\t")) && this.rawHeaders.length > 0) {
         const lastPair = this.rawHeaders[this.rawHeaders.length - 1]!;
-        lastPair[1] = lastPair[1] + " " + line.trim();
+        const continuation = " " + line.trim();
+        lastPair[1] += continuation;
         const lower = lastPair[0].toLowerCase();
-        this.headers.set(lower, lastPair[1]);
+        this.headers.set(lower, this.headers.get(lower)! + continuation);
         continue;
       }
 
@@ -328,7 +333,7 @@ export class HttpResponseParser {
       const chunk = this.buffer.subarray();
       this.emitOrAccumulate(chunk);
       this.bodyBytesRead += chunk.length;
-      if (this.bodyBytesRead > HttpResponseParser.MAX_BODY_SIZE) {
+      if (!this.onBodyChunk && this.bodyBytesRead > HttpResponseParser.MAX_BODY_SIZE) {
         throw new Error("Response body exceeds maximum size");
       }
       this.buffer = Buffer.alloc(0);
@@ -336,8 +341,26 @@ export class HttpResponseParser {
     return false;
   }
 
+  /** Pass on the data of each chunk as it arrives, so that a large chunk does not have to be complete first. */
   private parseChunkedBody(): boolean {
     while (true) {
+      if (this.chunkDataLeft > 0) {
+        const data = Buffer.from(this.buffer.subarray(0, this.chunkDataLeft));
+        if (data.length === 0) return false;
+        this.emitOrAccumulate(data);
+        this.bodyBytesRead += data.length;
+        this.chunkDataLeft -= data.length;
+        this.buffer = this.buffer.subarray(data.length);
+        if (this.chunkDataLeft > 0) return false;
+        this.inChunkEnd = true;
+      }
+
+      if (this.inChunkEnd) {
+        if (this.buffer.length < 2) return false;
+        this.buffer = this.buffer.subarray(2);
+        this.inChunkEnd = false;
+      }
+
       const idx = this.buffer.indexOf("\r\n");
       if (idx === -1) return false;
 
@@ -346,31 +369,19 @@ export class HttpResponseParser {
       const sizeStr = semiIdx >= 0 ? sizeLine.substring(0, semiIdx) : sizeLine;
       const chunkSize = parseInt(sizeStr, 16);
 
-      if (Number.isNaN(chunkSize) || chunkSize < 0) {
+      if (!Number.isSafeInteger(chunkSize) || chunkSize < 0) {
         throw new Error(`Invalid chunk size: ${sizeLine.substring(0, 20)}`);
       }
-      if (chunkSize > HttpResponseParser.MAX_BODY_SIZE) {
-        throw new Error("Chunk size exceeds maximum body size");
-      }
-
-      if (chunkSize === 0) {
-        this.buffer = this.buffer.subarray(idx + 2);
-        this.state = ParserState.Trailers;
-        return true;
-      }
-
-      const totalNeeded = idx + 2 + chunkSize + 2;
-      if (this.buffer.length < totalNeeded) return false;
-
-      const chunkData = Buffer.from(this.buffer.subarray(idx + 2, idx + 2 + chunkSize));
-      this.emitOrAccumulate(chunkData);
-      this.bodyBytesRead += chunkSize;
-
-      if (this.bodyBytesRead > HttpResponseParser.MAX_BODY_SIZE) {
+      if (!this.onBodyChunk && this.bodyBytesRead + chunkSize > HttpResponseParser.MAX_BODY_SIZE) {
         throw new Error("Response body exceeds maximum size");
       }
 
-      this.buffer = this.buffer.subarray(totalNeeded);
+      this.buffer = this.buffer.subarray(idx + 2);
+      if (chunkSize === 0) {
+        this.state = ParserState.Trailers;
+        return true;
+      }
+      this.chunkDataLeft = chunkSize;
     }
   }
 

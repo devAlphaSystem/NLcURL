@@ -39,9 +39,10 @@ export interface ECHOptions {
 
 /**
  * Parse a serialized ECHConfigList into structured parameters.
+ * The entries are split, but not validated. The handshake refuses an invalid entry.
  *
  * @param {Buffer} data - Raw ECHConfigList buffer.
- * @returns {ECHParameters|null} Parsed parameters, or `null` if the data is invalid.
+ * @returns {ECHParameters|null} Parsed parameters, or `null` if the list is cut off or has no complete entry.
  */
 export function parseECHConfigList(data: Buffer): ECHParameters | null {
   if (data.length < 4) return null;
@@ -356,7 +357,7 @@ export class ECHSender {
  * Parse ECH retry configuration from a server's EncryptedExtensions.
  *
  * @param {Buffer} data - Serialized ECHConfigList from the retry_configs extension.
- * @returns {ECHParameters | null} Parsed retry parameters, or `null` if invalid.
+ * @returns {ECHParameters | null} Parsed retry parameters, or `null` as for {@link parseECHConfigList}.
  */
 export function parseECHRetryConfigs(data: Buffer): ECHParameters | null {
   return parseECHConfigList(data);

@@ -1,10 +1,19 @@
+import { bareHost } from "../utils/url.js";
+
+/** Return a host in the form that a URL gives it, without the brackets of an IPv6 address. */
+function normalizeHost(entry: string): string {
+  const host = bareHost(entry.toLowerCase());
+  const url = `http://[${host}]/`;
+  return URL.canParse(url) ? bareHost(new URL(url).hostname) : host;
+}
+
 function matchesNoProxy(hostname: string, noProxy: string): boolean {
   if (noProxy === "*") return true;
 
-  const host = hostname.toLowerCase();
+  const host = normalizeHost(hostname);
   const entries = noProxy
     .split(",")
-    .map((e) => e.trim().toLowerCase())
+    .map((e) => normalizeHost(e.trim()))
     .filter(Boolean);
 
   for (const entry of entries) {

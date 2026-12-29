@@ -4,7 +4,7 @@
 import { describe, it, type TestContext } from "node:test";
 import { strict as assert } from "node:assert";
 import { execFile } from "node:child_process";
-import { createHash, generateKeyPairSync } from "node:crypto";
+import { createHash, generateKeyPairSync, X509Certificate } from "node:crypto";
 import * as diagnosticsChannel from "node:diagnostics_channel";
 import { getEventListeners, once } from "node:events";
 import * as http from "node:http";
@@ -21,6 +21,7 @@ import { brotliCompressSync } from "node:zlib";
 
 import { NLcURLSession } from "../../src/core/session.js";
 import type { NLcURLRequest, NLcURLSessionConfig } from "../../src/core/request.js";
+import type { NLcURLResponse } from "../../src/core/response.js";
 import { ProtocolNegotiator } from "../../src/http/negotiator.js";
 import { buildGoawayFrame, buildHeadersFrame, buildRstStreamFrame, buildSettingsFrame } from "../../src/http/h2/frames.js";
 import { DoHResolver } from "../../src/dns/doh-resolver.js";
@@ -116,7 +117,7 @@ describe("Integration: connection of a streamed HTTP/1.1 body", () => {
 
   it("is free when the body has arrived, also if nobody reads it", { timeout: 5000 }, async (t) => {
     const { session, stats } = await setup(t, "http", (_req, res) => void res.end("ok"));
-    const responses = [];
+    const responses: NLcURLResponse[] = [];
     for (let i = 0; i < 10; i++) responses.push(await session.get("", { stream: true }));
     assert.equal((await parallel(10, (i) => text(responses[i]!.body!))).join(), Array(10).fill("ok").join());
     assert.ok(stats.mostOpen <= 6);
@@ -364,6 +365,171 @@ describe("Integration: an HTTP/2 connection that gets GOAWAY", () => {
     assert.ok((await downloaded).rawBody.equals(content));
     await until(() => clients[0]!.destroyed);
     assert.deepEqual([stats.requests.length, clients.length, clients[1]!.destroyed], [4, 2, false]);
+  });
+});
+
+describe("Integration: a request that an HTTP/2 server ends without an answer and without an error", () => {
+  /** Send a request after a first one. The server reads it, ends it in the given way, and would answer it the second time. */
+  async function send(t: TestContext, method: "GET" | "POST" | "PATCH" | "PUT", end: (stream: http2.ServerHttp2Stream) => void, config: NLcURLSessionConfig = {}) {
+    let ended = false;
+    const handler: Handler = (req, res) => {
+      req.resume().on("end", () => {
+        if (req.url !== "/record" || ended) return void res.end("ok");
+        ended = true;
+        end((req as unknown as http2.Http2ServerRequest).stream);
+      });
+    };
+    const { session, stats } = await setup(t, "h2", handler, config);
+    await session.get("");
+    const answer = session.request({ url: "record", method, body: method === "GET" ? undefined : "example" });
+    return { answer, deliveries: () => stats.requests.filter((url) => url === "/record").length };
+  }
+  const reset = (stream: http2.ServerHttp2Stream) => stream.close(http2.constants.NGHTTP2_NO_ERROR);
+
+  for (const method of ["POST", "PATCH"] as const) {
+    it(`sends a ${method} only once after a reset, because the server may have processed it`, { timeout: 5000 }, async (t) => {
+      const { answer, deliveries } = await send(t, method, reset, { retry: { count: 1, delay: 1, jitter: 0, retryOn: () => false } });
+      await assert.rejects(answer, { name: "ProtocolError", code: "ERR_PROTOCOL", errorCode: 0 });
+      assert.equal(deliveries(), 1);
+    });
+  }
+
+  for (const method of ["GET", "PUT"] as const) {
+    it(`sends a ${method} again after a reset, because it is idempotent`, { timeout: 5000 }, async (t) => {
+      const { answer, deliveries } = await send(t, method, reset);
+      assert.deepEqual([(await answer).text(), deliveries()], ["ok", 2]);
+    });
+  }
+
+  it("sends a POST again when GOAWAY says that the server did not process it", { timeout: 5000 }, async (t) => {
+    const { answer, deliveries } = await send(t, "POST", (stream) => stream.session!.goaway(http2.constants.NGHTTP2_NO_ERROR, stream.id! - 2));
+    assert.deepEqual([(await answer).text(), deliveries()], ["ok", 2]);
+  });
+});
+
+describe("Integration: a request whose options are getters of a class", () => {
+  it("is sent with the values of the getters", { timeout: 5000 }, async (t) => {
+    const methods: string[] = [];
+    const { session, base } = await setup(t, "http", (req, res) => {
+      methods.push(`${req.method} ${req.headers["authorization"]}`);
+      res.end();
+    });
+    const seen: unknown[] = [];
+    session.onRequest((req) => {
+      seen.push(req.timeout);
+      return req;
+    });
+    class Limits {
+      get response() {
+        return 5000;
+      }
+    }
+    class Head implements NLcURLRequest {
+      readonly timeout = new Limits();
+      readonly url = base;
+      get method() {
+        return "HEAD" as const;
+      }
+      get auth() {
+        return { type: "bearer" as const, token: "token" };
+      }
+    }
+    await session.request(new Head());
+    assert.deepEqual([methods, seen], [["HEAD Bearer token"], [{ response: 5000 }]]);
+  });
+
+  it("reads each query parameter once, also when the parameters are an iterable object", { timeout: 5000 }, async (t) => {
+    const urls: unknown[] = [];
+    const { session, base } = await setup(t, "http", (req, res) => {
+      urls.push(req.url);
+      res.end();
+    });
+    const seen: unknown[] = [];
+    session.onRequest((req) => {
+      seen.push(req.params?.["q"]);
+      return req;
+    });
+    let reads = 0;
+    const query = {
+      get q() {
+        return ++reads === 1 ? "A" : "B";
+      },
+      [Symbol.iterator]() {
+        return Object.entries(this)[Symbol.iterator]();
+      },
+    };
+    await session.get(base, { params: query });
+    assert.deepEqual([urls, seen, reads], [["/?q=A"], ["A"], 1]);
+  });
+});
+
+describe("Integration: options that the caller changes right after the call", () => {
+  for (const [name, limit, onSession] of [
+    ["without a rate limit", false, false],
+    ["with a rate limit", true, false],
+    ["when they belong to the session", false, true],
+    ["when they belong to the session, with a rate limit", true, true],
+  ] as const) {
+    it(`have no effect on the request ${name}`, { timeout: 5000 }, async (t) => {
+      const spki = new X509Certificate(cert.cert).publicKey.export({ type: "spki", format: "der" });
+      const pins = [`sha256//${createHash("sha256").update(spki).digest("base64")}`];
+      const options = { tls: { pinnedPublicKey: pins } };
+      const { session, stats } = await setup(t, "https", (_req, res) => void res.end("ok"), onSession ? options : {});
+      if (limit) session.setRateLimit({ maxRequests: 10, windowMs: 1000 });
+      const answer = session.get("", onSession ? {} : options);
+      pins[0] = `sha256//${Buffer.alloc(32).toString("base64")}`;
+      assert.equal((await answer).text(), "ok");
+      await assert.rejects(session.get("", onSession ? {} : options), { name: "TLSError" });
+      assert.equal(stats.requests.length, 1);
+    });
+  }
+});
+
+describe("Integration: a request object that the caller uses again with a rate limit", () => {
+  it("is sent each time with the values that it had at the call", { timeout: 5000 }, async (t) => {
+    const seen: string[] = [];
+    const { session, base } = await setup(t, "http", (req, res) => {
+      seen.push(`${req.url} ${req.headers["x-id"]} ${req.headers["authorization"]}`);
+      res.end();
+    });
+    session.setRateLimit({ maxRequests: 10, windowMs: 1000 });
+    const headers: Record<string, string> = {};
+    const auth = { type: "bearer" as const, token: "" };
+    const request: NLcURLRequest = { url: "", headers, auth };
+    await parallel(3, (i) => {
+      request.url = `${base}${i}`;
+      headers["x-id"] = `${i}`;
+      auth.token = `token${i}`;
+      return session.request(request);
+    });
+    assert.deepEqual(seen.sort(), ["/0 0 Bearer token0", "/1 1 Bearer token1", "/2 2 Bearer token2"]);
+  });
+
+  it("shows the interceptors the params and the timeout that it had at the call", { timeout: 5000 }, async (t) => {
+    const { session, base } = await setup(t, "http", (_req, res) => void res.end());
+    session.setRateLimit({ maxRequests: 10, windowMs: 1000 });
+    const seen: unknown[] = [];
+    session.onRequest((req) => {
+      seen.push([req.url, req.params, req.timeout]);
+      return req;
+    });
+    const params = { q: "a" };
+    const timeout = { response: 5000 };
+    const answer = session.get(base, { params, timeout });
+    params.q = "b";
+    timeout.response = -1;
+    await answer;
+    assert.deepEqual(seen, [[`${base}?q=a`, { q: "a" }, { response: 5000 }]]);
+  });
+
+  it("does not skip the certificate check when the caller sets insecure after the call", { timeout: 5000 }, async (t) => {
+    const { session, base, stats } = await setup(t, "https", (_req, res) => void res.end());
+    session.setRateLimit({ maxRequests: 10, windowMs: 1000 });
+    const request: NLcURLRequest = { url: base, insecure: false };
+    const answer = session.request(request);
+    request.insecure = true;
+    await assert.rejects(answer, { name: "TLSError" });
+    assert.deepEqual(stats.requests, []);
   });
 });
 

@@ -250,3 +250,26 @@ describe("HTTP/1.1 streamed body that the server cuts", () => {
     await new Promise((resolve) => setTimeout(resolve, 50));
   });
 });
+
+describe("HTTP/1.1 timings.firstByte", () => {
+  for (const [name, send] of [
+    ["buffered", sendH1Request],
+    ["streamed", sendH1StreamingRequest],
+  ] as const) {
+    it(`ends with the headers of a ${name} response, not with its body`, { timeout: 2000 }, async (t) => {
+      t.mock.timers.enable({ apis: ["Date"], now: 0 });
+      const connection = new Duplex({ read() {}, write: (_chunk, _encoding, callback) => callback() });
+      const sent = send(connection, request);
+      for (const [time, data] of [
+        [50, "HTTP/1.1 103 Early Hints\r\n\r\n"],
+        [100, "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nfirst"],
+        [500, "-last"],
+      ] as const) {
+        t.mock.timers.setTime(time);
+        connection.push(data);
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      assert.equal((await sent).timings.firstByte, 100);
+    });
+  }
+});

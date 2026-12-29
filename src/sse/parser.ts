@@ -115,7 +115,7 @@ export class SSEParser {
 
   private checkLineLength(length: number): void {
     if (length > SSEParser.MAX_LINE_LENGTH) {
-      throw new Error(`SSE line exceeds maximum length of ${SSEParser.MAX_LINE_LENGTH} bytes`);
+      throw new Error(`SSE line exceeds maximum length of ${SSEParser.MAX_LINE_LENGTH} characters`);
     }
   }
 
@@ -149,7 +149,7 @@ export class SSEParser {
       case "data":
         this.dataSize += value.length + 1;
         if (this.dataSize > SSEParser.MAX_EVENT_SIZE) {
-          throw new Error(`SSE event data exceeds maximum size of ${SSEParser.MAX_EVENT_SIZE} bytes`);
+          throw new Error(`SSE event data exceeds maximum size of ${SSEParser.MAX_EVENT_SIZE} characters`);
         }
         this.dataLines.push(value);
         break;

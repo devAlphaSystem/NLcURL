@@ -4,6 +4,7 @@
  */
 import { describe, it } from "node:test";
 import { strict as assert } from "node:assert";
+import { setTimeout as sleep } from "node:timers/promises";
 import { RateLimiter } from "../../src/middleware/rate-limiter.js";
 
 describe("RateLimiter", () => {
@@ -29,6 +30,16 @@ describe("RateLimiter", () => {
     await limiter.acquire();
     const elapsed = Date.now() - start;
     assert.ok(elapsed >= 30, `Expected delay >= 30ms, got ${elapsed}ms`);
+  });
+
+  it("waits with one timer when the window is too long for a timer", async (t) => {
+    const { mock } = t.mock.method(globalThis, "setTimeout");
+    const limiter = new RateLimiter({ maxRequests: 1, windowMs: 2 ** 31 });
+    await limiter.acquire();
+    void limiter.acquire();
+    await sleep(30);
+    for (const { result } of mock.calls) clearTimeout(result);
+    assert.equal(mock.callCount(), 1);
   });
 
   it("refills tokens after window expires", async () => {

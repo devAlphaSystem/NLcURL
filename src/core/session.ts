@@ -1,3 +1,4 @@
+import { types } from "node:util";
 import type { NLcURLRequest, NLcURLSessionConfig, RequestBody } from "./request.js";
 import { NLcURLResponse } from "./response.js";
 import { AbortError, HTTPError, NLcURLError } from "./errors.js";
@@ -73,6 +74,13 @@ interface Exchange {
   response: NLcURLResponse;
 }
 
+/** Copy a timeout, so that a later change by the caller has no effect. Each limit is read by name, because it can be a getter of a class. */
+function copyTimeout(timeout: NLcURLRequest["timeout"]): NLcURLRequest["timeout"] {
+  if (!timeout || typeof timeout === "number") return timeout;
+  const { connect, tls, response, total } = timeout;
+  return Object.fromEntries(Object.entries({ connect, tls, response, total }).filter(([, limit]) => limit !== undefined));
+}
+
 /**
  * Manages a persistent HTTP session with connection pooling, cookie storage,
  * caching, HSTS enforcement, interceptors, rate limiting, and retry logic.
@@ -127,7 +135,7 @@ export class NLcURLSession {
   }
 
   /**
-   * Registers a request interceptor invoked before each outgoing request.
+   * Registers a request interceptor. It runs once for each call, before retries and redirects.
    *
    * @param {RequestInterceptor} fn - The interceptor function.
    * @returns {this} The session instance for chaining.
@@ -138,7 +146,7 @@ export class NLcURLSession {
   }
 
   /**
-   * Registers a response interceptor invoked after each incoming response.
+   * Registers a response interceptor. It runs once for each call, on the final response.
    *
    * @param {ResponseInterceptor} fn - The interceptor function.
    * @returns {this} The session instance for chaining.
@@ -242,7 +250,7 @@ export class NLcURLSession {
   }
 
   /**
-   * Sends an HTTP QUERY request (RFC 9110).
+   * Sends an HTTP QUERY request.
    *
    * @param {string} url - The target URL.
    * @param {RequestBody} [body] - The query body.
@@ -268,12 +276,14 @@ export class NLcURLSession {
     }
 
     validateRequest(input as unknown as Record<string, unknown>);
+    const { tls, ech, dns, auth, proxyAuth } = this.config;
+    const options = snapshotOptions({ tls: input.tls ?? tls, ech: input.ech ?? ech, dns: input.dns ?? dns, auth: input.auth ?? auth, proxyAuth: input.proxyAuth ?? proxyAuth, headerOrder: input.headerOrder });
+    const merged = { ...this.mergeDefaults(input), ...options };
 
     if (this.rateLimiter) {
       await this.rateLimiter.acquire();
     }
 
-    const merged = this.mergeDefaults(input);
     const { blockPrivateIPs, blockDangerousPorts } = merged;
     const callerOrigin = new URL(merged.url).origin;
 
@@ -358,6 +368,7 @@ export class NLcURLSession {
       if (cacheEval.serveCached) {
         this.logger.debug(`cache hit (fresh) ${req.method} ${req.url}`);
         const cached = await this.interceptors.processResponse(this.cacheStore.responseFromEntry(cacheEval.serveCached, req));
+        this.throwIfTooLarge(req, cached);
         this.throwIfNotOk(req, cached);
         return cached;
       }
@@ -427,16 +438,16 @@ export class NLcURLSession {
       response.timings.total = Date.now() - totalStart;
     }
 
+    if (this.cookieJar) {
+      const url = new URL(response.url);
+      this.cookieJar.setCookies(response.headers, url, response.rawHeaders);
+    }
+
     if (this.cacheStore && response.status === 304 && response.redirectCount === 0 && cacheEval?.matchedEntry) {
       this.logger.debug(`cache revalidation 304 ${req.method} ${req.url}`);
       response = this.cacheStore.mergeNotModified(cacheEval.matchedEntry, response);
     } else if (this.cacheStore && cacheEval?.shouldStore && cacheMode !== "no-store" && !response.body) {
       this.cacheStore.store(sent, response);
-    }
-
-    if (this.cookieJar) {
-      const url = new URL(response.url);
-      this.cookieJar.setCookies(response.headers, url, response.rawHeaders);
     }
 
     response = await this.interceptors.processResponse(response);
@@ -450,11 +461,7 @@ export class NLcURLSession {
       }
     }
 
-    const maxResponseSize = req.maxResponseSize ?? this.config.maxResponseSize;
-    if (maxResponseSize !== undefined && response.rawBody.length > maxResponseSize) {
-      throw new NLcURLError(`Response body size (${response.rawBody.length}) exceeds maxResponseSize (${maxResponseSize})`, "ERR_BODY_TOO_LARGE");
-    }
-
+    this.throwIfTooLarge(req, response);
     this.throwIfNotOk(req, response);
 
     return response;
@@ -505,6 +512,13 @@ export class NLcURLSession {
     this.negotiator.close();
   }
 
+  private throwIfTooLarge(req: NLcURLRequest, response: NLcURLResponse): void {
+    const maxResponseSize = req.maxResponseSize ?? this.config.maxResponseSize;
+    if (maxResponseSize !== undefined && response.rawBody.length > maxResponseSize) {
+      throw new NLcURLError(`Response body size (${response.rawBody.length}) exceeds maxResponseSize (${maxResponseSize})`, "ERR_BODY_TOO_LARGE");
+    }
+  }
+
   private throwIfNotOk(req: NLcURLRequest, response: NLcURLResponse): void {
     const shouldThrow = req.throwOnError ?? this.config.throwOnError;
     if (shouldThrow && !response.ok) {
@@ -519,8 +533,9 @@ export class NLcURLSession {
 
     let url = this.absoluteURL(input);
     validateUrl(url);
-    if (input.params) {
-      url = appendParams(url, input.params);
+    const params = input.params && { ...input.params };
+    if (params) {
+      url = appendParams(url, params);
     }
 
     const headers = normalizeHeaders(cfg.headers, input.headers);
@@ -548,7 +563,8 @@ export class NLcURLSession {
       maxRedirects: input.maxRedirects ?? cfg.maxRedirects ?? MAX_REDIRECTS,
       insecure: input.insecure ?? cfg.insecure ?? false,
       httpVersion: input.httpVersion ?? cfg.httpVersion,
-      timeout: input.timeout ?? cfg.timeout,
+      params,
+      timeout: copyTimeout(input.timeout ?? cfg.timeout),
       acceptEncoding: input.acceptEncoding ?? cfg.acceptEncoding,
       dnsFamily: input.dnsFamily ?? cfg.dnsFamily,
       tls: input.tls ?? cfg.tls,
@@ -609,9 +625,13 @@ export class NLcURLSession {
     return profile;
   }
 
-  /** Run an operation, but reject with an AbortError as soon as the signal aborts. */
+  /** Run an operation, but reject with an AbortError as soon as the signal aborts. A failure is always an Error, also one of another realm. */
   private abortable<T>(signal: AbortSignal | undefined, run: () => Promise<T>): Promise<T> {
-    if (!signal) return run();
+    const result = () =>
+      run().catch((err: unknown) => {
+        throw err instanceof Error || types.isNativeError(err) ? err : new NLcURLError(String(err), "ERR_UNKNOWN");
+      });
+    if (!signal) return result();
     if (signal.aborted) return Promise.reject(new AbortError());
 
     return new Promise<T>((resolve, reject) => {
@@ -619,14 +639,14 @@ export class NLcURLSession {
         reject(new AbortError());
       };
       signal.addEventListener("abort", onAbort, { once: true });
-      run().then(
+      result().then(
         (value) => {
           signal.removeEventListener("abort", onAbort);
           resolve(value);
         },
         (err: unknown) => {
           signal.removeEventListener("abort", onAbort);
-          reject(err instanceof Error ? err : new NLcURLError(String(err), "ERR_UNKNOWN"));
+          reject(err);
         },
       );
     });
@@ -660,7 +680,8 @@ export class NLcURLSession {
       }
 
       const isRedirect = REDIRECT_STATUSES.has(response.status);
-      if (!isRedirect || !shouldFollow) {
+      const location = response.headers["location"];
+      if (!isRedirect || !shouldFollow || !location) {
         if (redirectCount > 0) {
           const redirected = new NLcURLResponse({
             status: response.status,
@@ -686,10 +707,6 @@ export class NLcURLSession {
         throw new NLcURLError(`Maximum redirect limit (${maxRedirects}) exceeded`, "ERR_MAX_REDIRECTS");
       }
 
-      const location = response.headers["location"];
-      if (!location) {
-        return { request: currentReq, response };
-      }
       response.body?.destroy();
 
       if (response.rawHeaders) {

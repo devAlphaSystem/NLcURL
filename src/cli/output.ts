@@ -98,7 +98,8 @@ OPTIONS:
     -X, --request <METHOD>       HTTP method (GET, POST, PUT, DELETE, etc.)
     -H, --header <HEADER>        Add a request header (Name: Value)
     -d, --data <DATA>            Form data, repeated values joined with & (sets method to POST if not specified)
-    --data-raw <DATA>            Same as --data
+    --data-ascii, --data-raw <DATA>
+                                 Same as --data
     -A, --user-agent <AGENT>     Set the User-Agent header
     -o, --output <FILE>          Write response body to file
     -I, --head                   Send HEAD request, show headers only
@@ -116,7 +117,7 @@ IMPERSONATION:
     --list-profiles              List all available browser profiles
 
 CONNECTION:
-    -x, --proxy <URL>            Proxy URL (http, socks4, socks5)
+    -x, --proxy <URL>            Proxy URL (http, https, socks4, socks5)
     -U, --proxy-user <USER:PASS> Proxy authentication
     -k, --insecure               Skip TLS certificate verification
     -L, --location               Follow redirects (default)

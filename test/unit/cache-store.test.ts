@@ -247,6 +247,144 @@ describe("CacheStore", () => {
     });
   });
 
+  describe("replacing an entry of a full cache", () => {
+    const a = { url: "https://example.com/a" };
+    const b = { url: "https://example.com/b" };
+    const answer = (body: string) => new NLcURLResponse({ status: 200, statusText: "OK", headers: { "cache-control": "max-age=60" }, rawBody: Buffer.from(body), httpVersion: "HTTP/1.1", url: a.url, redirectCount: 0, timings: { dns: 0, connect: 0, tls: 0, firstByte: 0, total: 0 }, request: { url: a.url, method: "GET", headers: {} } });
+    const bodies = (store: CacheStore) => [a, b].map((req) => store.lookup(req).entry?.body.toString());
+
+    for (const [name, config] of [
+      ["maxEntries", { maxEntries: 2 }],
+      ["maxSize", { maxSize: 6 }],
+    ] as const) {
+      it(`keeps the other entries when the new one fits in ${name}`, () => {
+        const store = new CacheStore(config);
+        store.store(a, answer("one"));
+        store.store(b, answer("two"));
+        store.store(b, answer("new"));
+        assert.deepEqual([bodies(store), store.size, store.totalSize], [["one", "new"], 2, 6]);
+      });
+    }
+
+    it("still removes the least recently used entry when a larger replacement does not fit", () => {
+      const store = new CacheStore({ maxSize: 6 });
+      store.store(a, answer("one"));
+      store.store(b, answer("two"));
+      store.store(b, answer("larger"));
+      assert.deepEqual([bodies(store), store.size, store.totalSize], [[undefined, "larger"], 1, 6]);
+    });
+  });
+
+  describe("repeated header fields", () => {
+    const req: NLcURLRequest = { url: "https://example.com/" };
+    type Fields = Array<[string, string]>;
+
+    /** Create a response as the HTTP clients do: every field in `rawHeaders`, and the joined values in `headers`. */
+    const answer = (status: number, rawHeaders: Fields) => {
+      const headers: Record<string, string> = {};
+      for (const [name, value] of rawHeaders) {
+        const key = name.toLowerCase();
+        headers[key] = key in headers ? `${headers[key]}${key === "set-cookie" ? "; " : ", "}${value}` : value;
+      }
+      return new NLcURLResponse({ status, statusText: "", headers, rawHeaders, rawBody: Buffer.from(status === 200 ? "stored" : ""), httpVersion: "HTTP/1.1", url: req.url, redirectCount: 0, timings: { dns: 0, connect: 0, tls: 0, firstByte: 0, total: 0 }, request: { url: req.url, method: "GET", headers: {} } });
+    };
+    const fields: Fields = [
+      ["Cache-Control", "max-age=60"],
+      ["Set-Cookie", "a=1"],
+      ["Set-Cookie", "b=2"],
+      ["X-Note", "one"],
+      ["x-note", "two"],
+      ["X-Other", "three"],
+      ["X-Other", "four"],
+      ["Content-Length", "6"],
+    ];
+    const storeWith = (rawHeaders: Fields) => {
+      const store = new CacheStore();
+      store.store(req, answer(200, rawHeaders));
+      return { store, entry: store.lookup(req).entry! };
+    };
+
+    it("come back from the cache as they were received, with one current Age", (t) => {
+      t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+      const { store, entry } = storeWith([["Age", "5"], ...fields]);
+      t.mock.timers.tick(10_000);
+      const cached = store.responseFromEntry(entry, req);
+      assert.deepEqual(
+        [cached.getAll("set-cookie"), cached.getAll("X-NOTE")],
+        [
+          ["a=1", "b=2"],
+          ["one", "two"],
+        ],
+      );
+      assert.deepEqual(
+        cached.rawHeaders.filter(([name]) => name.toLowerCase() !== "age"),
+        fields,
+      );
+      assert.deepEqual([cached.getAll("age"), cached.headers["age"]], [["15"], "15"]);
+    });
+
+    it("are all replaced by the fields of a 304 with the same name, and the others stay separate", () => {
+      const { store, entry } = storeWith(fields);
+      const merged = store.mergeNotModified(
+        entry,
+        answer(304, [
+          ["x-NOTE", "five"],
+          ["X-Note", "six"],
+          ["X-New", "seven"],
+          ["Content-Length", "0"],
+          ["Content-Encoding", "gzip"],
+          ["Transfer-Encoding", "chunked"],
+        ]),
+      );
+      const expected = {
+        "x-note": ["five", "six"],
+        "x-new": ["seven"],
+        "x-other": ["three", "four"],
+        "set-cookie": ["a=1", "b=2"],
+        "cache-control": ["max-age=60"],
+        "content-length": ["6"],
+        "content-encoding": [],
+        "transfer-encoding": [],
+      };
+      for (const response of [merged, store.responseFromEntry(store.lookup(req).entry!, req)]) {
+        for (const [name, values] of Object.entries(expected)) {
+          assert.deepEqual(response.getAll(name), values, name);
+          assert.equal(response.headers[name], values.length ? values.join(name === "set-cookie" ? "; " : ", ") : undefined, name);
+        }
+      }
+    });
+
+    it("do not change in the entry when a caller changes a response", () => {
+      const change = (response: NLcURLResponse) => {
+        for (const field of response.rawHeaders) field[1] = "changed";
+        response.rawHeaders.push(["X-Added", "added"]);
+        for (const name of Object.keys(response.headers)) response.headers[name] = "changed";
+      };
+      const original = answer(200, structuredClone(fields));
+      const store = new CacheStore();
+      store.store(req, original);
+      change(original);
+      const entry = store.lookup(req).entry!;
+      const update = answer(304, [["X-New", "seven"]]);
+      const merged = store.mergeNotModified(entry, update);
+      for (const response of [update, merged, store.responseFromEntry(entry, req)]) change(response);
+      const cached = store.responseFromEntry(entry, req);
+      assert.deepEqual(
+        cached.rawHeaders.filter(([name]) => name.toLowerCase() !== "age"),
+        [...fields, ["X-New", "seven"]],
+      );
+      assert.deepEqual([cached.headers["x-new"], cached.headers["x-note"]], ["seven", "one, two"]);
+    });
+
+    it("come from the joined map in an entry that has no raw fields", () => {
+      const { store, entry } = storeWith(fields);
+      const { rawHeaders: _, ...older } = entry;
+      assert.deepEqual(store.responseFromEntry(older, req).getAll("x-note"), ["one, two"]);
+      const merged = store.mergeNotModified(older, answer(304, [["X-Note", "five"]]));
+      assert.deepEqual([merged.getAll("x-note"), merged.getAll("x-other")], [["five"], ["three, four"]]);
+    });
+  });
+
   describe("CACHEABLE_STATUS", () => {
     it("does not store a 304, which has no body of its own", () => {
       const store = new CacheStore();
@@ -256,11 +394,15 @@ describe("CacheStore", () => {
       assert.equal(store.size, 0);
     });
 
-    it("includes standard cacheable status codes", () => {
-      const expected = [200, 203, 204, 300, 301, 308, 404, 405, 410, 414, 501];
-      for (const status of expected) {
-        assert.ok(expected.includes(status));
-      }
+    it("stores the statuses that RFC 9110 section 15.1 allows without explicit freshness, and no others", () => {
+      const isStored = (status: number) => {
+        const store = new CacheStore();
+        const url = "https://example.com/";
+        store.store({ url }, new NLcURLResponse({ status, statusText: "", headers: {}, rawBody: Buffer.alloc(0), httpVersion: "HTTP/1.1", url, redirectCount: 0, timings: { dns: 0, connect: 0, tls: 0, firstByte: 0, total: 0 }, request: { url, method: "GET", headers: {} } }));
+        return store.size === 1;
+      };
+      const cacheable = [200, 203, 204, 300, 301, 308, 404, 405, 410, 414, 501];
+      assert.deepEqual([...cacheable, 201, 302, 303, 307, 400, 403, 500, 503].filter(isStored), cacheable);
     });
   });
 });

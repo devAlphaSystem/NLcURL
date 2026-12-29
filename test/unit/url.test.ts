@@ -4,7 +4,7 @@
  */
 import { describe, it } from "node:test";
 import { strict as assert } from "node:assert";
-import { resolveURL, appendParams, parseURL, originOf, sniHost, hostPort, requestPath } from "../../src/utils/url.js";
+import { writtenPort, resolveURL, appendParams, parseURL, originOf, sniHost, hostPort, requestPath } from "../../src/utils/url.js";
 
 describe("resolveURL", () => {
   it("resolves a relative path against a base URL", () => {
@@ -83,6 +83,25 @@ describe("parseURL", () => {
     assert.equal(url.hostname, "[::1]");
     assert.equal(url.port, "8080");
   });
+});
+
+describe("writtenPort", () => {
+  for (const [url, expected] of [
+    ["http://host:80", 80],
+    ["http://host:80/path", 80],
+    ["https://host:443", 443],
+    ["http://user:pass@[::1]:80", 80],
+    ["http://host:3128", 3128],
+    ["socks5://host:1080", 1080],
+    ["http://host", undefined],
+    ["http://[::1]", undefined],
+    ["http://user:80@host", undefined],
+    ["http://host/path:80", undefined],
+  ] as const) {
+    it(`is ${expected} for ${url}`, () => {
+      assert.equal(writtenPort(url), expected);
+    });
+  }
 });
 
 describe("originOf", () => {

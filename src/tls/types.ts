@@ -25,15 +25,15 @@ export interface TLSConnectOptions {
   family?: 4 | 6;
   /** Logger instance for diagnostic output. */
   logger?: Logger;
-  /** Client certificate in PEM or DER format. */
+  /** Client certificate in PEM format. */
   cert?: string | Buffer;
-  /** Private key for client certificate authentication. */
+  /** Private key for client certificate authentication, in PEM format. */
   key?: string | Buffer;
   /** Passphrase for encrypted private keys. */
   passphrase?: string;
   /** PKCS#12 / PFX certificate bundle. */
   pfx?: string | Buffer;
-  /** Custom certificate authority chain. */
+  /** Custom certificate authority chain in PEM format. */
   ca?: string | Buffer | Array<string | Buffer>;
   /** ECH config list for Encrypted Client Hello. Only the stealth engine uses it. */
   echConfigList?: Buffer;
@@ -83,15 +83,15 @@ export interface ITLSEngine {
 
 /** Client certificate and key configuration subset. */
 export interface TLSOptions {
-  /** Client certificate in PEM or DER format. */
+  /** Client certificate in PEM format. */
   cert?: string | Buffer;
-  /** Private key for client authentication. */
+  /** Private key for client authentication, in PEM format. */
   key?: string | Buffer;
   /** Passphrase for encrypted private keys. */
   passphrase?: string;
   /** PKCS#12 / PFX certificate bundle. */
   pfx?: string | Buffer;
-  /** Custom certificate authority chain. */
+  /** Custom certificate authority chain in PEM format. */
   ca?: string | Buffer | Array<string | Buffer>;
   /** Expected SPKI pin(s) for public-key pinning. */
   pinnedPublicKey?: string | string[];

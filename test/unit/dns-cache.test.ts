@@ -104,6 +104,36 @@ describe("DNSCache", () => {
       assert.throws(() => cache.set("example.com", "A", rogue), /rebinding/i);
     });
 
+    for (const [type, code, first, other, shown] of [
+      ["A", 1, [203, 0, 113, 5], [192, 0, 113, 5], "192.0.113.5"],
+      ["AAAA", 28, [0x20, 1, 0xd, 0xb8, ...Array(11).fill(0), 0x80], [0x20, 1, 0xd, 0xb8, ...Array(11).fill(0), 0x90], "2001:db8:0:0:0:0:0:90"],
+    ] as const) {
+      it(`tells ${type} addresses apart that differ only in a byte above 127, and names the refused one`, () => {
+        const record = (bytes: readonly number[]) => [{ name: "example.com", type: code, ttl: 300, data: Buffer.from(bytes) }];
+        const cache = new DNSCache();
+        cache.set("example.com", type, record(first));
+        assert.doesNotThrow(() => cache.set("example.com", type, record(first)));
+        assert.throws(() => cache.set("example.com", type, record(other)), { message: `DNS rebinding detected for example.com: address ${shown} not in pinned set` });
+      });
+    }
+
+    it("compares only addresses, not the other records of an answer", () => {
+      const alias = (data: string) => ({ name: "example.com", type: 5, ttl: 300, data: Buffer.from(data, "hex") });
+      const cache = new DNSCache();
+      cache.set("example.com", "A", [alias("0163c08b"), makeRecord(300)]);
+      assert.doesNotThrow(() => cache.set("example.com", "A", [alias("0163c0b4"), makeRecord(300)]));
+      const rogue = { ...makeRecord(300), data: Buffer.from([127, 0, 0, 1]) };
+      assert.throws(() => cache.set("example.com", "A", [alias("0163c0b4"), rogue]), /address 127\.0\.0\.1 not in pinned set/);
+    });
+
+    it("pins the first answer that has an address", () => {
+      const alias = { name: "example.com", type: 5, ttl: 300, data: Buffer.from("0163c08b", "hex") };
+      const cache = new DNSCache();
+      cache.set("example.com", "A", [alias]);
+      assert.doesNotThrow(() => cache.set("example.com", "A", [alias, makeRecord(300)]));
+      assert.throws(() => cache.set("example.com", "A", [{ ...makeRecord(300), data: Buffer.from([127, 0, 0, 1]) }]), /rebinding/);
+    });
+
     it("does not throw when pinning is disabled", () => {
       const cache = new DNSCache({ pinning: false });
       const original = [{ name: "example.com", type: 1, ttl: 300, data: Buffer.from([1, 2, 3, 4]) }];

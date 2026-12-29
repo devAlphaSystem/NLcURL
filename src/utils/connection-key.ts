@@ -95,7 +95,7 @@ export function transportKey(request: NLcURLRequest, profile: BrowserProfile | u
 }
 
 /**
- * Return the key of the cached responses that a request may use. Besides the options of {@link transportKey}, all credentials count.
+ * Return the key of the cached responses that a request may use. Besides the options of {@link transportKey}, the HTTP and proxy authorization count. Cookies and other headers do not.
  *
  * @param {NLcURLRequest} request - Request with header names in lower case. A relative URL counts as one unknown server.
  * @returns {string} Key that does not reveal its input.
@@ -112,13 +112,16 @@ function copy<T extends string | Buffer | Array<string | Buffer> | undefined>(va
   return (value instanceof Uint8Array ? Buffer.from(value) : value) as T;
 }
 
+/** The options that decide about connections and are objects or lists of the caller. */
+type ConnectionOptions = Pick<NLcURLRequest, "tls" | "ech" | "dns" | "auth" | "proxyAuth" | "headerOrder">;
+
 /**
  * Copy the options that decide about connections. The key, the cache and the handshake then use the same values.
  *
- * @param {NLcURLRequest} request - Request.
- * @returns {Pick<NLcURLRequest, "tls" | "ech" | "dns" | "auth" | "proxyAuth" | "headerOrder">} Copies of the options.
+ * @param {ConnectionOptions} request - Request, or only these options.
+ * @returns {ConnectionOptions} Copies of the options.
  */
-export function snapshotOptions(request: NLcURLRequest): Pick<NLcURLRequest, "tls" | "ech" | "dns" | "auth" | "proxyAuth" | "headerOrder"> {
+export function snapshotOptions(request: ConnectionOptions): ConnectionOptions {
   const { tls, ech, dns, auth, proxyAuth, headerOrder } = request;
   return {
     tls: tls && { ...tls, cert: copy(tls.cert), key: copy(tls.key), pfx: copy(tls.pfx), ca: copy(tls.ca), pinnedPublicKey: copy(tls.pinnedPublicKey), crl: copy(tls.crl) },

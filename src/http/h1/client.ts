@@ -1,7 +1,7 @@
 import type { Duplex, PassThrough } from "node:stream";
 import type { NLcURLRequest } from "../../core/request.js";
 import { NLcURLResponse } from "../../core/response.js";
-import { AbortError, HTTPError, TimeoutError } from "../../core/errors.js";
+import { AbortError, HTTPError, TimeoutError, toError } from "../../core/errors.js";
 import { encodeRequest } from "./encoder.js";
 import { HttpResponseParser, type ParsedResponse } from "./parser.js";
 import { decompressBody } from "../../utils/encoding.js";
@@ -48,14 +48,15 @@ export async function sendH1Request(stream: Duplex, request: NLcURLRequest, opti
     };
   }
 
-  const parsed = await exchange(stream, encoded, parser, request, options.onDone);
+  const onHeaders = () => {
+    timings.firstByte = Date.now() - sendStart;
+  };
+  const parsed = await exchange(stream, encoded, parser, request, onHeaders, options.onDone);
 
   if (onDownloadProgress) {
     downloadTotalBytes = parsed.body.length;
     onDownloadProgress({ bytes: downloadTotalBytes, totalBytes: downloadTotalBytes, percent: 100 });
   }
-
-  timings.firstByte = Date.now() - sendStart;
 
   const encoding = parsed.headers.get("content-encoding");
   let body: Buffer;
@@ -158,11 +159,12 @@ function keepsConnection(parser: HttpResponseParser): boolean {
   return parser.getHeadersResult().headers.get("connection")?.toLowerCase() !== "close";
 }
 
-/** Send a request and read its whole response. */
-function exchange(stream: Duplex, encoded: Buffer, parser: HttpResponseParser, request: NLcURLRequest, onDone?: (reusable: boolean) => void): Promise<ParsedResponse> {
+/** Send a request and read its whole response. `onHeaders` is called once, when the headers have arrived. */
+function exchange(stream: Duplex, encoded: Buffer, parser: HttpResponseParser, request: NLcURLRequest, onHeaders: () => void, onDone?: (reusable: boolean) => void): Promise<ParsedResponse> {
   return new Promise<ParsedResponse>((resolve, reject) => {
     let settled = false;
     let written = false;
+    let headersReported = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
 
     const fail = (err: Error) => {
@@ -178,14 +180,21 @@ function exchange(stream: Duplex, encoded: Buffer, parser: HttpResponseParser, r
 
     const onData = (chunk: Buffer) => {
       try {
-        if (parser.feed(chunk)) {
+        const done = parser.feed(chunk);
+
+        if (!headersReported && parser.headersParsed) {
+          headersReported = true;
+          onHeaders();
+        }
+
+        if (done) {
           settled = true;
           cleanup();
           onDone?.(written && keepsConnection(parser));
           resolve(parser.getResult());
         }
       } catch (err) {
-        fail(err instanceof Error ? err : new Error(String(err)));
+        fail(toError(err));
       }
     };
 
@@ -232,7 +241,7 @@ function exchange(stream: Duplex, encoded: Buffer, parser: HttpResponseParser, r
       try {
         request.onUploadProgress?.({ bytes: encoded.length, totalBytes: encoded.length, percent: 100 });
       } catch (callbackErr) {
-        fail(callbackErr instanceof Error ? callbackErr : new Error(String(callbackErr)));
+        fail(toError(callbackErr));
       }
     });
   });
@@ -276,7 +285,7 @@ function exchangeStreaming(stream: Duplex, encoded: Buffer, parser: HttpResponse
           onDone?.(written && keepsConnection(parser));
         }
       } catch (err) {
-        fail(err instanceof Error ? err : new Error(String(err)));
+        fail(toError(err));
       }
     };
 
